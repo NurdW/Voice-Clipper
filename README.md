@@ -140,11 +140,23 @@ input look identical in a short capture window, so `clipctl doctor` reports
 makes it *create* a directory called `gsr.mp4` and write `Replay_<ts>.mp4`
 inside it. Pass the directory.
 
-**gsr puts each `-a` on its own audio track; sources joined with `|` are mixed
-into one.** Separate flags produce streams tagged by origin (`name=Applications:
-discord`), which is what makes per-source levels possible in an editor. The man
-page does not say this; it was confirmed with ffprobe. An app that is not running
-still yields a silent track, so track order stays stable across clips.
+**gsr puts each `-a` on its own audio track.** Separate flags produce streams
+tagged by origin (`name=Applications: discord`), which is what makes per-source
+levels possible in an editor. An app that is not running still yields a silent
+track, so track order stays stable across clips.
+
+**Never join two sources with `|`.** The man page calls this "combining" and it
+sounds like mixing, but it is not: gsr packs the sources into separate
+channels, so you get one source in the left ear and the other in the right. A
+clip measured left-channel correlation +0.996 with the mic track and +0.190 with
+the right, which is the whole of a "my clips are one-eared" bug report. A test
+(`no_track_ever_combines_two_sources`) fails if a `|` ever reappears in the
+launch list.
+
+**The first track is the only one a player like VLC plays**, so the source you
+want to hear when you double-click a clip must be first in
+`~/.config/clipper/gsr_audio.txt`. Everything below it is still in the file,
+selectable from the player's audio menu.
 
 **A missing audio *device* stops gsr starting at all; a missing app does not.**
 `filter_available()` probes `--list-audio-devices` before launch and drops

@@ -5,10 +5,10 @@ default-members = [".", "gui"]
 
 [package]
 name = "clipper"
-version = "2.1.0"
+version = "2.2.2"
 license = "GPL-3.0-or-later"
 edition = "2024"
-description = "Voice-triggered game clipping: saves the OBS replay buffer when you say one of your phrases. Fully offline."
+description = "Voice-triggered game clipping: saves GPU Screen Recorder's replay buffer when you say one of your phrases. Fully offline."
 
 [[bin]]
 name = "clipctl"

@@ -25,7 +25,7 @@ macro_rules! say {
 }
 
 #[derive(Parser)]
-#[command(name = "clipctl", version, about = "Voice-triggered game clipping (offline)")]
+#[command(name = "clipctl", version, about = "Voice-triggered game clipping: saves GPU Screen Recorder's replay buffer on a spoken phrase (offline)")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

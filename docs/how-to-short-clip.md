@@ -92,9 +92,9 @@ gpu-screen-recorder --list-audio-devices       # device names
 An app that is **not running** when the recorder starts still gets a track, a
 silent one, which keeps the track order stable between clips.
 
-The switches apply on the next recorder start, including to each component of a
-mixed track. For custom devices, `pactl --format=json list sources` must be able
-to identify the device as a capture input or playback monitor. If it can't,
+The switches apply on the next recorder start. For custom devices, `pactl
+--format=json list sources` must be able to identify the device as a capture
+input or playback monitor. If it can't,
 Clipper skips that device when either switch is off rather than guessing from
 its name. Mic-off excludes capture inputs; it can't remove your voice if another
 app has already routed it into the desktop sound.
@@ -276,7 +276,7 @@ Put these in `~/.bashrc`, or in the service file if you want them permanent.
 | `CLIPPER_GSR_DIR` | `gsr_dir.txt`, else `~/Videos/clips` | where replays are written |
 | `CLIPPER_GSR_BITRATE` | `40000` | kilobits/sec, constant bitrate. This is a RAM dial too: 180 s at 40 Mbps is about 0.9 GB |
 | `CLIPPER_GSR_FPS` | `60` | frame rate |
-| `CLIPPER_GSR_AUDIO` | *(unset)* | overrides the whole audio file as one mixed track; rarely what you want |
+| `CLIPPER_GSR_AUDIO` | *(unset)* | replaces the whole audio file; `\|` separates the sources, and each one still gets its own track |
 | `VOICE_CLIPPER_POS` | *(unset)* | where the window opens, e.g. `3690,300` for a second monitor |
 
 ### Why the window runs through XWayland

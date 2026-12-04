@@ -47,13 +47,16 @@ fn mic_off_filters_the_config_file_and_the_environment_override() {
     .unwrap();
 
     for (setting, expected) in [
+        // Mic off: both mic-role sources go, the speakers monitor and the app
+        // selectors stay, and the `|` line never appears because a combined
+        // track is one source in each ear rather than a mix.
         (
             None,
-            "device:speakers_copy|default_output\ndevice:speakers_copy\ndefault_output\napp:game\napp-inverse:chat",
+            "device:speakers_copy\ndefault_output\napp-inverse:chat",
         ),
         (
             Some("device:studio_mic|app-inverse:override|default_output|device:speakers_copy"),
-            "default_output|device:speakers_copy\napp-inverse:override\ndefault_output\ndevice:speakers_copy",
+            "app-inverse:override\ndefault_output\ndevice:speakers_copy",
         ),
     ] {
         let mut child = Command::new(env::current_exe().unwrap());

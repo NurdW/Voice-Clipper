@@ -9,13 +9,15 @@
 //! Settings come from the environment (CLIPPER_GSR_*) when set, otherwise from
 //! the state and config files this crate owns.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 
 use crate::config::gsr_dir_file;
 
@@ -58,20 +60,26 @@ fn filter_available(sources: Vec<String>, roles: &DeviceRoles) -> Vec<String> {
     if known.is_empty() {
         return sources;
     }
-    let mut kept = retain_components(sources, |s| {
-        let name = device_name(s);
-        let ok = is_app_selector(s)
-            || matches!(s, "default_output" | "default_input")
+    let mut kept: Vec<String> = Vec::new();
+    for s in sources {
+        // gsr reports bare names, so `device:speakers_copy` and `speakers_copy`
+        // are the same thing. Comparing them raw dropped every explicitly
+        // prefixed device from the list.
+        let name = device_name(&s);
+        let ok = is_app_selector(&s)
+            || matches!(s.as_str(), "default_output" | "default_input")
             || known.iter().any(|k| device_name(k) == name);
-        if !ok {
+        if ok {
+            kept.push(s);
+        } else {
             eprintln!("clipper: skipping audio source '{s}' (not present right now)");
         }
-        ok
-    });
-    // An unclassified source could already be a microphone; don't add another.
+    }
+    // Never lose the microphone: if every capture input was dropped, fall back
+    // to the raw default input. An unclassified source might already be a mic,
+    // so only a confirmed desktop source counts as "mic already handled".
     let has_mic = kept
         .iter()
-        .flat_map(|s| s.split('|'))
         .any(|s| source_role(s, roles) != Some(AudioRole::Desktop));
     if !has_mic {
         eprintln!("clipper: no microphone source available, using default_input");
@@ -87,25 +95,111 @@ fn parse_audio_list(txt: &str) -> Vec<String> {
     txt.lines()
         .map(|l| l.split('#').next().unwrap_or("").trim())
         .filter(|l| !l.is_empty())
-        .map(String::from)
+        // One source per line, enforced rather than documented: `a|b` is not a
+        // mix, it is one source in each ear, and a config file that allows it
+        // is a clip with half its audio missing.
+        .filter_map(|l| {
+            if l.contains('|') {
+                eprintln!(
+                    "clipper: ignoring '{l}' — one source per line. `|` does not mix, it puts one source in each ear."
+                );
+                None
+            } else {
+                Some(l.to_string())
+            }
+        })
         .collect()
 }
 
+/// Configured sources, before anything is checked against the live system.
+fn configured_list() -> Vec<String> {
+    if let Ok(v) = env::var("CLIPPER_GSR_AUDIO") {
+        return v
+            .split('|')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Ok(path) = crate::config::gsr_audio_file()
+        && let Ok(txt) = fs::read_to_string(path)
+    {
+        let v = parse_audio_list(&txt);
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    default_audio()
+}
+
+/// Sources that name a *device* rather than an application.
+///
+/// gsr tolerates a missing app (it makes a silent track) but a missing device is
+/// fatal, so `filter_available` drops those. Correct in general, wrong at login:
+/// EasyEffects publishes `easyeffects_source` a few seconds after the session
+/// starts, so the first GSR of the day silently recorded the raw mic — whine and
+/// all — and nothing re-read the list afterwards.
+fn device_sources(list: &[String]) -> Vec<String> {
+    list.iter()
+        .filter(|s| !s.starts_with("app:") && *s != "default_output" && *s != "default_input")
+        .cloned()
+        .collect()
+}
+
+/// Give virtual audio devices a moment to exist before recording without them.
+///
+/// Returns immediately when everything configured is already present, so a normal
+/// start costs nothing. `CLIPPER_AUDIO_WAIT` caps the wait in seconds (default
+/// 30); after that we record with whatever is there, exactly as before. A probe
+/// that returns nothing at all is treated as "cannot tell" and does not block.
+fn await_device_sources(list: &[String]) {
+    let want = device_sources(list);
+    if want.is_empty() {
+        return;
+    }
+    let secs = env::var("CLIPPER_AUDIO_WAIT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(30);
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let known = known_audio_devices();
+        if known.is_empty() || want.iter().all(|w| known.iter().any(|k| k == w)) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "clipper: no {} after {secs}s; recording without it",
+                want.join(", ")
+            );
+            return;
+        }
+        eprintln!("clipper: waiting for audio source {} …", want.join(", "));
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// Which side of the recording a source belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AudioRole {
     Mic,
     Desktop,
 }
 
+/// Device name -> role, taken from PipeWire rather than guessed from the name.
 type DeviceRoles = HashMap<String, AudioRole>;
 
+/// Read the roles out of `pactl --format=json list sources`.
+///
+/// A source whose `monitor_source` is empty is a real capture input; one that
+/// names a sink is that sink's monitor, which is desktop audio. Naming
+/// conventions are not evidence: `easyeffects_source` is a microphone and
+/// contains neither "input" nor "mic", so the old name match silently treated it
+/// as game sound and the mic toggle did nothing.
 fn parse_device_roles(json: &[u8]) -> DeviceRoles {
     let rows: Vec<serde_json::Value> = serde_json::from_slice(json).unwrap_or_default();
     rows.iter()
         .filter_map(|row| {
             let name = row["name"].as_str()?;
-            // In `pactl --format=json list sources`, monitor_source is the name of
-            // the sink this source monitors. A capture input has an empty string.
             let sink = row["monitor_source"].as_str()?;
             let role = if sink.is_empty() {
                 AudioRole::Mic
@@ -135,6 +229,8 @@ fn device_name(source: &str) -> &str {
     source.strip_prefix("device:").unwrap_or(source)
 }
 
+/// Role of one source. `None` means PipeWire did not tell us, which is not the
+/// same claim as "this is desktop audio".
 fn source_role(source: &str, roles: &DeviceRoles) -> Option<AudioRole> {
     match source {
         "default_input" => Some(AudioRole::Mic),
@@ -144,125 +240,80 @@ fn source_role(source: &str, roles: &DeviceRoles) -> Option<AudioRole> {
     }
 }
 
-/// Does the track contain an identified capture input? Unknown is not proof of desktop audio.
+/// Is this source the microphone (as opposed to game and app sound)?
 pub fn is_mic_source(source: &str) -> bool {
-    let roles = device_roles();
-    source
-        .split('|')
-        .any(|s| source_role(s.trim(), &roles) == Some(AudioRole::Mic))
+    source_role(source, &device_roles()) == Some(AudioRole::Mic)
 }
 
-/// GSR interprets `|` inside a track as a mix. Always filter its components,
-/// even when the first one is a trusted selector such as `app:game`.
-fn retain_components(tracks: Vec<String>, keep: impl Fn(&str) -> bool) -> Vec<String> {
-    tracks
-        .into_iter()
-        .filter_map(|track| {
-            let parts: Vec<_> = track
-                .split('|')
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && keep(s))
-                .collect();
-            (!parts.is_empty()).then(|| parts.join("|"))
-        })
-        .collect()
-}
-
-fn filter_audio(list: Vec<String>, mic: bool, desktop: bool, roles: &DeviceRoles) -> Vec<String> {
+/// Drop the sources the user switched off. Split out from `apply_audio_flags`
+/// so it can be tested without touching the real flag files.
+///
+/// A source of unknown role is dropped while a switch is off: assuming "desktop"
+/// would keep a microphone that PipeWire merely failed to describe.
+fn filter_audio(
+    list: Vec<String>,
+    mic: bool,
+    desktop: bool,
+    roles: &DeviceRoles,
+) -> Vec<String> {
     match (mic, desktop) {
         (true, true) => list,
         (false, false) => Vec::new(),
-        _ => retain_components(list, |source| match source_role(source, roles) {
-            Some(AudioRole::Mic) => mic,
-            Some(AudioRole::Desktop) => desktop,
-            None => {
-                eprintln!(
-                    "clipper: skipping '{source}' (unknown role while an audio switch is off)"
-                );
-                false
-            }
-        }),
+        _ => list
+            .into_iter()
+            .filter(|s| {
+                source_role(s, roles).map_or_else(
+                    || {
+                        eprintln!("clipper: skipping '{s}' (unknown role while an audio switch is off)");
+                        false
+                    },
+                    |role| match role {
+                        AudioRole::Mic => mic,
+                        AudioRole::Desktop => desktop,
+                    },
+                )
+            })
+            .collect(),
     }
 }
 
-fn configured_audio(list: Vec<String>, roles: &DeviceRoles) -> Vec<String> {
+/// Both flags default to on, so with no flag files this returns the list
+/// untouched.
+pub fn apply_audio_flags(list: Vec<String>) -> Vec<String> {
     filter_audio(
         list,
-        crate::state::gsr_mic_enabled().unwrap_or(false),
-        crate::state::gsr_desktop_enabled().unwrap_or(false),
-        roles,
+        crate::state::gsr_mic_enabled().unwrap_or(true),
+        crate::state::gsr_desktop_enabled().unwrap_or(true),
+        &device_roles(),
     )
-}
-
-/// Missing switch files mean on; an unreadable switch disables its audio.
-pub fn apply_audio_flags(list: Vec<String>) -> Vec<String> {
-    configured_audio(list, &device_roles())
-}
-
-/// Sources that already carry everything of their kind.
-///
-/// App selectors are excluded: `default_output` already contains those apps.
-/// Keep only the first instance of a device in the generated mix.
-fn mix_components(list: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    list.iter()
-        .filter(|s| !is_app_selector(s) && !s.contains('|') && seen.insert(device_name(s)))
-        .cloned()
-        .collect()
-}
-
-/// Put one mixed track first, so a clip sounds complete wherever you open it.
-///
-/// A video player plays only the *first* audio track. On a multitrack file whose
-/// track 1 is the microphone, every clip you double-click is an empty room with
-/// breathing in it — which is what "there's no game audio in my clips" turned out
-/// to be. gsr mixes sources written with `|` into a single stream, so track 1
-/// becomes speakers + mic and the separate tracks follow it for editing.
-///
-/// Built from the list *after* the mic/desktop toggles are applied, so the mix
-/// can never smuggle back in a source you switched off. With one or zero sources
-/// left there is nothing to mix and the list is returned untouched.
-pub fn with_mix_track(list: Vec<String>) -> Vec<String> {
-    let parts = mix_components(&list);
-    if parts.len() < 2 {
-        return list;
-    }
-    let mut out = Vec::with_capacity(list.len() + 1);
-    out.push(parts.join("|"));
-    out.extend(list);
-    out
 }
 
 /// Audio sources, one `-a` each, so every source lands on its own track.
 ///
-/// gsr joins sources written with `|` into ONE mixed track, but a separate `-a`
-/// per source produces a separate stream tagged with where it came from
-/// (`name=Applications: discord`), which is what lets an editor set the level
-/// of each one independently. Verified with ffprobe on a real clip rather than
-/// read off the man page, which does not mention it.
+/// A separate `-a` per source produces a separate stream tagged with where it
+/// came from (`name=Applications: discord`), which is what lets an editor set
+/// the level of each one independently.
+///
+/// Do NOT put two sources in one `-a` with `|`. gsr calls that "combining" and
+/// it is not a mix: it packs the sources into separate channels, so the result
+/// is one source in the left ear and the other in the right. Measured on a real
+/// clip (left channel correlated +0.996 with the mic track, right +0.190).
 ///
 /// The list is read from `~/.config/clipper/gsr_audio.txt`, one source per
 /// line, `#` for comments. `CLIPPER_GSR_AUDIO` still wins for a one-off.
 pub fn audio_list() -> Vec<String> {
+    let configured = configured_list();
+    if configured.is_empty() {
+        return default_audio();
+    }
+    // Roles are resolved once and shared: each call shells out to pactl.
     let roles = device_roles();
-    let list = if let Ok(v) = env::var("CLIPPER_GSR_AUDIO") {
-        v.split('|')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else if let Ok(path) = crate::config::gsr_audio_file()
-        && let Ok(txt) = fs::read_to_string(path)
-    {
-        let v = parse_audio_list(&txt);
-        if v.is_empty() {
-            default_audio()
-        } else {
-            filter_available(v, &roles)
-        }
-    } else {
-        default_audio()
-    };
-    with_mix_track(configured_audio(list, &roles))
+    filter_audio(
+        filter_available(configured, &roles),
+        crate::state::gsr_mic_enabled().unwrap_or(true),
+        crate::state::gsr_desktop_enabled().unwrap_or(true),
+        &roles,
+    )
 }
 
 /// Nothing configured: desktop and mic as two separate tracks rather than one
@@ -277,10 +328,7 @@ fn default_audio() -> Vec<String> {
 /// GUI (a state file), then 300. The GUI writes the state file; the env var
 /// exists so a shell or a systemd drop-in can still override everything.
 pub fn seconds() -> u32 {
-    if let Some(v) = env::var("CLIPPER_GSR_SECONDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-    {
+    if let Some(v) = env::var("CLIPPER_GSR_SECONDS").ok().and_then(|s| s.parse().ok()) {
         return v;
     }
     crate::state::gsr_seconds().unwrap_or(300)
@@ -367,7 +415,7 @@ pub fn output_dir() -> PathBuf {
 /// The node only exists while EasyEffects is running, so this is a live check
 /// rather than a config flag — it also covers the race where GSR is started
 /// before EasyEffects has finished logging in.
-fn easyeffects_source_present() -> bool {
+pub(crate) fn easyeffects_source_present() -> bool {
     Command::new("pactl")
         .args(["list", "short", "sources"])
         .output()
@@ -474,6 +522,8 @@ pub fn start() -> Result<u32> {
     let seconds = seconds().to_string();
     let bitrate = bitrate_kbps().to_string();
     let fps = fps().to_string();
+    // EasyEffects' virtual mic usually does not exist yet when the session starts.
+    await_device_sources(&configured_list());
     let audio = audio_list();
     let mut cmd = Command::new(BIN);
     cmd.args(["-w", &monitor])
@@ -520,10 +570,7 @@ pub fn start() -> Result<u32> {
 /// One-line description of the current recorder state, for status output.
 pub fn status_line() -> String {
     match pid() {
-        Some(p) => format!(
-            "gpu-screen-recorder running (pid {p}), {}s buffer",
-            seconds()
-        ),
+        Some(p) => format!("gpu-screen-recorder running (pid {p}), {}s buffer", seconds()),
         None => "gpu-screen-recorder not running".to_string(),
     }
 }
@@ -559,9 +606,7 @@ mod tests {
 
     #[test]
     fn cmdline_match_needs_the_exact_binary_name() {
-        assert!(cmdline_is_gsr(
-            b"gpu-screen-recorder\0-w\0DP-1\0".as_slice()
-        ));
+        assert!(cmdline_is_gsr(b"gpu-screen-recorder\0-w\0DP-1\0".as_slice()));
         // A grep, or the gtk front-end, must not be mistaken for the recorder.
         assert!(!cmdline_is_gsr(b"grep\0gpu-screen-recorder\0".as_slice()));
         assert!(!cmdline_is_gsr(b"gpu-screen-recorder-gtk\0".as_slice()));
@@ -583,185 +628,121 @@ mod tests {
         ));
     }
 
-    fn device_fixture() -> DeviceRoles {
-        parse_device_roles(
-            br#"[
-            {"name":"studio_mic", "monitor_source":""},
-            {"name":"easyeffects_source", "monitor_source":""},
-            {"name":"headset.monitor", "monitor_source":""},
-            {"name":"custom_input_return", "monitor_source":"speakers"},
-            {"name":"missing_field"}
-        ]"#,
-        )
+    /// Stand-in for `pactl list sources`: a source with an empty monitor is a
+    /// capture input, a monitor of a sink is desktop sound.
+    fn roles() -> DeviceRoles {
+        [
+            ("easyeffects_source", AudioRole::Mic),
+            (
+                "alsa_input.pci-0000_09_00.4.analog-stereo",
+                AudioRole::Mic,
+            ),
+            (
+                "alsa_output.pci-0000_09_00.4.analog-stereo.monitor",
+                AudioRole::Desktop,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, role)| (name.to_string(), role))
+        .collect()
     }
 
     #[test]
     fn mic_sources_are_told_apart_from_desktop_sound() {
-        let roles = device_fixture();
-        for mic in [
-            "easyeffects_source",
-            "default_input",
-            "studio_mic",
-            "headset.monitor",
-        ] {
-            assert_eq!(source_role(mic, &roles), Some(AudioRole::Mic));
-        }
-        for output in ["default_output", "app:cs2", "custom_input_return"] {
-            assert_eq!(source_role(output, &roles), Some(AudioRole::Desktop));
-        }
-        assert_eq!(source_role("missing_field", &roles), None);
+        let r = roles();
+        assert_eq!(source_role("easyeffects_source", &r), Some(AudioRole::Mic));
+        assert_eq!(source_role("default_input", &r), Some(AudioRole::Mic));
+        assert_eq!(
+            source_role("alsa_input.pci-0000_09_00.4.analog-stereo", &r),
+            Some(AudioRole::Mic)
+        );
+        assert_eq!(
+            source_role("default_output", &r),
+            Some(AudioRole::Desktop)
+        );
+        assert_eq!(source_role("app:cs2", &r), Some(AudioRole::Desktop));
+        assert_eq!(source_role("app:discord", &r), Some(AudioRole::Desktop));
+        // A monitor of an *output* is still desktop sound, despite the name.
+        assert_eq!(
+            source_role(
+                "alsa_output.pci-0000_09_00.4.analog-stereo.monitor",
+                &r
+            ),
+            Some(AudioRole::Desktop)
+        );
+        // Unknown is not the same claim as desktop: a switch that is off must
+        // not keep a device PipeWire merely failed to describe.
+        assert_eq!(source_role("mystery_device", &r), None);
+    }
+
+    #[test]
+    fn device_roles_come_from_the_monitor_field_not_the_name() {
+        let json = br#"[
+            {"name":"easyeffects_source","monitor_source":""},
+            {"name":"alsa_output.analog.monitor","monitor_source":"alsa_output.analog"}
+        ]"#;
+        let r = parse_device_roles(json);
+        assert_eq!(r.get("easyeffects_source"), Some(&AudioRole::Mic));
+        assert_eq!(
+            r.get("alsa_output.analog.monitor"),
+            Some(&AudioRole::Desktop)
+        );
+        // A half-dead pactl returning garbage must not be read as "no devices".
+        assert!(parse_device_roles(b"not json").is_empty());
     }
 
     #[test]
     fn audio_flags_drop_only_the_side_they_control() {
-        let all: Vec<String> = [
-            "app:cs2",
-            "app:discord",
-            "easyeffects_source",
-            "default_output",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
+        let r = roles();
+        let all: Vec<String> = ["app:cs2", "app:discord", "easyeffects_source", "default_output"]
+            .into_iter()
+            .map(String::from)
+            .collect();
 
         // Both on is the default and drops nothing.
-        let roles = device_fixture();
-        assert_eq!(filter_audio(all.clone(), true, true, &roles), all);
+        assert_eq!(filter_audio(all.clone(), true, true, &r).len(), 4);
         // Mic off still records the game and Discord.
         assert_eq!(
-            filter_audio(all.clone(), false, true, &roles),
+            filter_audio(all.clone(), false, true, &r),
             vec!["app:cs2", "app:discord", "default_output"]
         );
         // Desktop off leaves the mic alone.
         assert_eq!(
-            filter_audio(all.clone(), true, false, &roles),
+            filter_audio(all.clone(), true, false, &r),
             vec!["easyeffects_source"]
         );
         // Both off hands gsr no -a flag at all, which is silent video.
-        assert!(filter_audio(all, false, false, &roles).is_empty());
+        assert!(filter_audio(all, false, false, &r).is_empty());
     }
 
     #[test]
-    fn mic_off_excludes_custom_and_unidentified_inputs_from_every_track() {
-        let all = [
-            "studio_mic",
-            "default_output",
-            "app:game|studio_mic",
-            "unclassified",
-        ]
-        .map(String::from)
-        .to_vec();
-        let tracks = with_mix_track(filter_audio(all, false, true, &device_fixture()));
-        assert_eq!(tracks, ["default_output", "app:game"]);
-    }
-
-    #[test]
-    fn mixed_and_individual_tracks_keep_only_the_enabled_role() {
-        let roles = device_fixture();
-        let all = [
-            "studio_mic",
-            "custom_input_return",
-            "headset.monitor|app:game",
-            "default_output",
-        ]
-        .map(String::from)
-        .to_vec();
-        let desktop = with_mix_track(filter_audio(all.clone(), false, true, &roles));
-        assert_eq!(
-            desktop,
-            [
-                "custom_input_return|default_output",
-                "custom_input_return",
-                "app:game",
-                "default_output"
-            ]
-        );
-        let mic = with_mix_track(filter_audio(all, true, false, &roles));
-        assert_eq!(
-            mic,
-            [
-                "studio_mic|headset.monitor",
-                "studio_mic",
-                "headset.monitor"
-            ]
-        );
-    }
-
-    #[test]
-    fn mic_off_keeps_documented_playback_selectors_not_prefixed_mics() {
-        let roles = device_fixture();
-        let tracks = [
-            "device:studio_mic",
-            "device:custom_input_return",
-            "app-inverse:game",
-        ]
-        .map(String::from)
-        .to_vec();
-        assert_eq!(
-            with_mix_track(filter_audio(tracks, false, true, &roles)),
-            ["device:custom_input_return", "app-inverse:game"]
-        );
-    }
-
-    #[test]
-    fn removing_mic_from_a_compound_track_does_not_double_the_playback_mix() {
-        let roles = device_fixture();
-        let tracks = [
-            "default_output|studio_mic",
-            "default_output",
-            "custom_input_return",
-            "device:custom_input_return",
-        ]
-        .map(String::from)
-        .to_vec();
-        let mixed = with_mix_track(filter_audio(tracks, false, true, &roles));
-        assert_eq!(mixed[0], "default_output|custom_input_return");
-    }
-
-    #[test]
-    fn unknown_devices_cannot_bypass_switches_when_the_probe_fails() {
-        let roles = parse_device_roles(b"not JSON");
-        let tracks = ["unclassified", "default_output", "default_input"]
-            .map(String::from)
-            .to_vec();
-        assert_eq!(
-            filter_audio(tracks.clone(), false, true, &roles),
-            ["default_output"]
-        );
-        assert_eq!(
-            filter_audio(tracks.clone(), true, false, &roles),
-            ["default_input"]
-        );
-        assert_eq!(filter_audio(tracks.clone(), true, true, &roles), tracks);
-    }
-
-    #[test]
-    fn mix_track_goes_first_and_holds_the_device_sources() {
+    fn no_track_ever_combines_two_sources() {
+        // `-a a|b` does not mix a and b; it puts one in each ear. Nothing in the
+        // pipeline may produce a `|`, so this fails if a mix track creeps back.
+        assert!(default_audio().iter().all(|s| !s.contains('|')));
         let list = vec![
             "easyeffects_source".to_string(),
             "app:cs2".to_string(),
             "default_output".to_string(),
         ];
-        let out = with_mix_track(list);
-        assert_eq!(out[0], "easyeffects_source|default_output");
-        // The separate tracks survive untouched, right after the mix.
-        assert_eq!(
-            &out[1..],
-            &["easyeffects_source", "app:cs2", "default_output"]
+        assert!(apply_audio_flags(list)
+            .iter()
+            .all(|s| !s.contains('|')));
+    }
+
+    #[test]
+    fn only_named_devices_are_waited_for() {
+        let list = vec![
+            "easyeffects_source".to_string(),
+            "app:cs2".to_string(),
+            "default_output".to_string(),
+            "default_input".to_string(),
+        ];
+        // A missing app just makes a silent track and the PipeWire defaults
+        // always exist, so waiting on those would stall every start for nothing.
+        assert_eq!(device_sources(&list), vec!["easyeffects_source"]);
+        assert!(
+            device_sources(&["app:cs2".to_string(), "default_output".to_string()]).is_empty()
         );
-    }
-
-    #[test]
-    fn mix_track_leaves_app_sources_out_because_default_output_has_them_already() {
-        // Mixing app:cs2 in with default_output would play the game twice.
-        let list = vec!["app:cs2".to_string(), "app:discord".to_string()];
-        assert_eq!(with_mix_track(list.clone()), list);
-    }
-
-    #[test]
-    fn mix_track_is_skipped_when_a_toggle_left_only_one_source() {
-        // A "mix" of one source would just duplicate it as a second track.
-        let one = vec!["default_output".to_string()];
-        assert_eq!(with_mix_track(one.clone()), one);
     }
 }

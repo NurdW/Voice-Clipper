@@ -36,6 +36,7 @@ pub fn install_signal_handlers() {
     }
 }
 
+/// What to do with one audio chunk, decided fresh every time.
 #[derive(Debug, PartialEq, Eq)]
 enum ChunkAction {
     Recognize,
@@ -43,6 +44,12 @@ enum ChunkAction {
     ReopenCapture,
 }
 
+/// The mute switch, read once per audio chunk.
+///
+/// This used to be polled about twice a second, which meant up to half a second
+/// of speech after you pressed the power button still reached the recogniser.
+/// On a privacy switch the answer to "when do we stop listening" has to be
+/// exact, so it is checked every time. An unreadable flag counts as muted.
 struct MuteGate {
     flag: PathBuf,
     muted: bool,
@@ -60,7 +67,8 @@ impl MuteGate {
     fn chunk_action(&mut self, reset: impl FnOnce()) -> ChunkAction {
         let state = self.flag.try_exists();
         if matches!(state, Ok(false)) {
-            // The old pipe can hold multiple chunks captured while muted.
+            // The old pipe can hold several chunks captured while muted, so the
+            // first chunk after unmute is thrown away with the pipe itself.
             return if std::mem::take(&mut self.muted) {
                 ChunkAction::ReopenCapture
             } else {
@@ -90,26 +98,19 @@ pub fn run() -> Result<()> {
         model.display()
     );
     let mut speech = Speech::new(&model, SAMPLE_RATE, &grammar)?;
-    eprintln!(
-        "clipper: listening. {} phrases armed. Ctrl-C to stop.",
-        phrases.len()
-    );
+    eprintln!("clipper: listening. {} phrases armed. Ctrl-C to stop.", phrases.len());
     for p in &phrases {
         eprintln!("  • {p}");
     }
 
     let mut buf = vec![0i16; CHUNK_SAMPLES];
-    let target = mic::target_from_env();
-    eprintln!(
-        "clipper: mic source: {}",
-        target
-            .clone()
-            .unwrap_or_else(|| "system default input".to_string())
-    );
+    let mut target = mic::listen_target();
+    eprintln!("clipper: mic source: {}", mic_label(&target));
     let mut mute = MuteGate::new(config::muted_flag()?);
     let mut mic = Mic::start(SAMPLE_RATE as u32, target.as_deref())?;
     let mut last_fire = Instant::now() - COOLDOWN;
     let mut last_buffer_check = Instant::now() - ENSURE_INTERVAL;
+    let mut last_mic_check = Instant::now() - ENSURE_INTERVAL;
 
     while !STOP.load(Ordering::SeqCst) {
         // gsr only records when something started it, and it can be killed by
@@ -118,6 +119,28 @@ pub fn run() -> Result<()> {
         if last_buffer_check.elapsed() >= ENSURE_INTERVAL {
             last_buffer_check = Instant::now();
             ensure_gsr_buffer();
+        }
+
+        // Whoever wins the login race decides what Vosk hears for the whole
+        // session unless we look again: EasyEffects publishes its filtered mic a
+        // few seconds after the session starts, and on the days it lost that
+        // race the listener ran on the raw mic all day. Re-resolving also means a
+        // crash degrades the input to the raw mic instead of going deaf, because
+        // the fallback is resolved before pw-record is ever started.
+        if last_mic_check.elapsed() >= ENSURE_INTERVAL {
+            last_mic_check = Instant::now();
+            let want = mic::listen_target();
+            if want != target {
+                eprintln!("clipper: mic source changing to {}", mic_label(&want));
+                match Mic::start(SAMPLE_RATE as u32, want.as_deref()) {
+                    Ok(m) => {
+                        target = want;
+                        mic = m;
+                        speech.reset();
+                    }
+                    Err(e) => eprintln!("clipper: could not switch mic: {e}"),
+                }
+            }
         }
 
         if let Err(e) = mic.read(&mut buf) {
@@ -130,6 +153,8 @@ pub fn run() -> Result<()> {
             continue;
         }
 
+        // Read every chunk even while muted, so the pipe never fills up with
+        // audio captured after you pressed the button.
         match mute.chunk_action(|| speech.reset()) {
             ChunkAction::Recognize => {}
             ChunkAction::Discard => continue,
@@ -139,6 +164,7 @@ pub fn run() -> Result<()> {
                 continue;
             }
         }
+
         if !speech.accept(&buf) {
             continue;
         }
@@ -176,6 +202,14 @@ pub fn run() -> Result<()> {
 
     eprintln!("clipper: stopping");
     Ok(())
+}
+
+/// Human name for the log: the node we named, or the system default if we named
+/// nothing (only possible when `CLIPPER_MIC` is set to something odd).
+fn mic_label(target: &Option<String>) -> String {
+    target
+        .clone()
+        .unwrap_or_else(|| "system default input".to_string())
 }
 
 /// True when `text` is the phrase and nothing else: same words, same order, no
@@ -243,15 +277,12 @@ pub fn hear(path: &str) -> Result<()> {
     let mut speech = Speech::new(&model, SAMPLE_RATE, &build_grammar(&phrases))?;
 
     let mut child = StdCommand::new("ffmpeg")
-        .args([
-            "-v", "error", "-i", path, "-f", "s16le", "-ac", "1", "-ar", "16000", "pipe:1",
-        ])
+        .args(["-v", "error", "-i", path, "-f", "s16le", "-ac", "1", "-ar", "16000", "pipe:1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            anyhow::anyhow!("could not run ffmpeg (install it, or feed a 16 kHz mono WAV): {e}")
-        })?;
+        .map_err(|e| anyhow::anyhow!("could not run ffmpeg (install it, or feed a 16 kHz mono WAV): {e}"))?
+        ;
     let mut stdout = child.stdout.take().expect("ffmpeg stdout pipe");
 
     let mut buf = vec![0i16; CHUNK_SAMPLES];
@@ -261,9 +292,8 @@ pub fn hear(path: &str) -> Result<()> {
     loop {
         let bytes = {
             use std::io::Read;
-            let slice = unsafe {
-                std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 2)
-            };
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 2) };
             match stdout.read(slice) {
                 Ok(n) if n > 0 => n / 2,
                 _ => break,
@@ -276,11 +306,7 @@ pub fn hear(path: &str) -> Result<()> {
             }
             heard_any = true;
             let hit = phrases.iter().find(|p| phrase_is_whole_utterance(&text, p));
-            println!(
-                "heard: {text}{}",
-                hit.map(|h| format!("   → MATCH \"{h}\""))
-                    .unwrap_or_default()
-            );
+            println!("heard: {text}{}", hit.map(|h| format!("   → MATCH \"{h}\"")).unwrap_or_default());
             if let Some(h) = hit {
                 matched.push(h.clone());
             }
@@ -292,11 +318,7 @@ pub fn hear(path: &str) -> Result<()> {
     if !tail.is_empty() {
         heard_any = true;
         let hit = phrases.iter().find(|p| phrase_is_whole_utterance(&tail, p));
-        println!(
-            "heard: {tail}{}",
-            hit.map(|h| format!("   → MATCH \"{h}\""))
-                .unwrap_or_default()
-        );
+        println!("heard: {tail}{}", hit.map(|h| format!("   → MATCH \"{h}\"")).unwrap_or_default());
         if let Some(h) = hit {
             matched.push(h.clone());
         }
@@ -308,10 +330,7 @@ pub fn hear(path: &str) -> Result<()> {
     } else if matched.is_empty() {
         println!("no phrase matched. Your phrases: {}", phrases.join(" | "));
     } else {
-        println!(
-            "{} phrase(s) matched — a live clip would have fired.",
-            matched.len()
-        );
+        println!("{} phrase(s) matched — a live clip would have fired.", matched.len());
     }
     Ok(())
 }
@@ -327,7 +346,7 @@ mod tests {
         let mut gate = MuteGate::new(flag.clone());
         let mut resets = 0;
         let mut accepted = Vec::new();
-        // Read 5 can straddle unmute: it started when the flag was still set.
+        // Chunk 5 can straddle unmute: it started while the flag was still set.
         for (sample, muted) in [
             (1, false),
             (2, true),

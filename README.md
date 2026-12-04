@@ -22,9 +22,10 @@ Wayland.
                                                         gpu-screen-recorder ──▶ clips
 ```
 
-GPU Screen Recorder records each audio source on its own track, so your mic can
-be muted or levelled independently of game sound in any editor — the same
-multitrack result OBS is used for, at a fraction of the capture overhead.
+GPU Screen Recorder *is* the buffer: it holds the last few minutes of capture in
+RAM and writes a clip when it is told to. It records each audio source on its
+own track, so your mic can be muted or levelled independently of game sound in
+any editor.
 
 ## Layout
 
@@ -62,7 +63,10 @@ multitrack result OBS is used for, at a fraction of the capture overhead.
 
 Environment overrides, all optional: `CLIPPER_GSR_DIR`, `CLIPPER_GSR_SECONDS`,
 `CLIPPER_GSR_AUDIO`, `CLIPPER_GSR_BITRATE`, `CLIPPER_GSR_FPS`,
-`CLIPPER_GSR_MONITOR`, `VOICE_CLIPPER_POS`.
+`CLIPPER_GSR_MONITOR`, `VOICE_CLIPPER_POS`, `CLIPPER_MIC` (force one microphone),
+`CLIPPER_AUDIO_WAIT` (seconds to wait for a named audio device before recording
+without it, default 30), `CLIPPER_DEBUG_JSON=1` (log Vosk's raw JSON, for when the
+recogniser's output is the mystery).
 
 ## Build and test
 
@@ -137,11 +141,23 @@ input look identical in a short capture window, so `clipctl doctor` reports
 makes it *create* a directory called `gsr.mp4` and write `Replay_<ts>.mp4`
 inside it. Pass the directory.
 
-**gsr puts each `-a` on its own audio track; sources joined with `|` are mixed
-into one.** Separate flags produce streams tagged by origin (`name=Applications:
-discord`), which is what makes per-source levels possible in an editor. The man
-page does not say this; it was confirmed with ffprobe. An app that is not running
-still yields a silent track, so track order stays stable across clips.
+**gsr puts each `-a` on its own audio track.** Separate flags produce streams
+tagged by origin (`name=Applications: discord`), which is what makes per-source
+levels possible in an editor. An app that is not running still yields a silent
+track, so track order stays stable across clips.
+
+**Never join two sources with `|`.** The man page calls this "combining" and it
+sounds like mixing, but it is not: gsr packs the sources into separate
+channels, so you get one source in the left ear and the other in the right. A
+clip measured left-channel correlation +0.996 with the mic track and +0.190 with
+the right, which is the whole of a "my clips are one-eared" bug report. A test
+(`no_track_ever_combines_two_sources`) fails if a `|` ever reappears in the
+launch list.
+
+**The first track is the only one a player like VLC plays**, so the source you
+want to hear when you double-click a clip must be first in
+`~/.config/clipper/gsr_audio.txt`. Everything below it is still in the file,
+selectable from the player's audio menu.
 
 **A missing audio *device* stops gsr starting at all; a missing app does not.**
 `filter_available()` probes `--list-audio-devices` before launch and drops
@@ -163,9 +179,20 @@ each socket with `--list-monitors` instead of trusting an environment value.
 so an app only gets the gate and noise suppression if it names that node.
 `gsr::mic_source()` checks whether the node exists and uses it, falling back to
 `default_input` when EasyEffects is not running — naming a node that is absent
-records no microphone at all. The clipper's own `pw-record` deliberately listens
-on the raw mic: a noise gate can swallow quiet speech, and a swallowed phrase is
-a missed clip.
+records no microphone at all. The clipper's own `pw-record` follows the same
+rule, and re-checks every 30s, so whichever of the two wins the login race no
+longer decides what Vosk hears all day.
+
+It did not used to. Listening on the raw mic was deliberate, because a noise gate
+can swallow quiet speech and a swallowed phrase is a missed clip. That trade was
+reversed by evidence: two clips fired on a clean `chat clip that` while the
+recorded mic track was digital silence for all 181 seconds, and whisper.cpp
+could not transcribe a word of the mic or find anything resembling the phrase in
+the show that was playing. A quiet room at −45 dBFS reaches the recogniser just
+fine, and a grammar restricted to three phrases will spend whatever it hears on
+one of them. Putting your own gate in front of Vosk is the only energy floor it
+has. The cost is the one originally feared: speak very softly and the gate may eat
+the trigger. `CLIPPER_MIC=alsa_input.<your-device>` puts the raw mic back.
 
 **Process discovery must read `/proc/*/cmdline`, not `/proc/*/comm`.** `comm` is
 truncated to 15 characters, so `gpu-screen-recorder` appears as
@@ -196,9 +223,9 @@ recognized. The GUI, `clipctl toggle`, and keyboard shortcuts can all change
 the flag without IPC.
 This does not mute the microphone track in the recorder.
 
-The recorder applies its own mic and desktop switches at startup, before making
-the mixed track. For named devices it reads `pactl --format=json list sources`
-to distinguish capture inputs from playback monitors, including custom names.
+The recorder applies its own mic and desktop switches at startup. For named
+devices it reads `pactl --format=json list sources` to distinguish capture
+inputs from playback monitors, including custom names.
 When either switch is off it omits devices it cannot identify. `default_input`,
 `default_output`, `app:`, and `app-inverse:` selectors do not need device
 metadata.

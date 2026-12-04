@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The always-on listener: mic -> Vosk keyword spotting -> replay save.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -35,6 +36,57 @@ pub fn install_signal_handlers() {
     }
 }
 
+/// What to do with one audio chunk, decided fresh every time.
+#[derive(Debug, PartialEq, Eq)]
+enum ChunkAction {
+    Recognize,
+    Discard,
+    ReopenCapture,
+}
+
+/// The mute switch, read once per audio chunk.
+///
+/// This used to be polled about twice a second, which meant up to half a second
+/// of speech after you pressed the power button still reached the recogniser.
+/// On a privacy switch the answer to "when do we stop listening" has to be
+/// exact, so it is checked every time. An unreadable flag counts as muted.
+struct MuteGate {
+    flag: PathBuf,
+    muted: bool,
+}
+
+impl MuteGate {
+    fn new(flag: PathBuf) -> Self {
+        let muted = flag.try_exists().unwrap_or(true);
+        if muted {
+            eprintln!("clipper: starting muted — ignoring speech");
+        }
+        Self { flag, muted }
+    }
+
+    fn chunk_action(&mut self, reset: impl FnOnce()) -> ChunkAction {
+        let state = self.flag.try_exists();
+        if matches!(state, Ok(false)) {
+            // The old pipe can hold several chunks captured while muted, so the
+            // first chunk after unmute is thrown away with the pipe itself.
+            return if std::mem::take(&mut self.muted) {
+                ChunkAction::ReopenCapture
+            } else {
+                ChunkAction::Recognize
+            };
+        }
+        if !self.muted {
+            match state {
+                Err(e) => eprintln!("clipper: cannot read mute state: {e}; ignoring speech"),
+                _ => eprintln!("clipper: muted — ignoring speech (audio still being read)"),
+            }
+            reset();
+            self.muted = true;
+        }
+        ChunkAction::Discard
+    }
+}
+
 pub fn run() -> Result<()> {
     config::ensure_dirs()?;
     let phrases = load_phrases()?;
@@ -54,12 +106,11 @@ pub fn run() -> Result<()> {
     let mut buf = vec![0i16; CHUNK_SAMPLES];
     let mut target = mic::listen_target();
     eprintln!("clipper: mic source: {}", mic_label(&target));
+    let mut mute = MuteGate::new(config::muted_flag()?);
     let mut mic = Mic::start(SAMPLE_RATE as u32, target.as_deref())?;
     let mut last_fire = Instant::now() - COOLDOWN;
-    let mut last_mute_check = Instant::now() - Duration::from_secs(1);
     let mut last_buffer_check = Instant::now() - ENSURE_INTERVAL;
     let mut last_mic_check = Instant::now() - ENSURE_INTERVAL;
-    let mut muted_logged = false;
 
     while !STOP.load(Ordering::SeqCst) {
         // gsr only records when something started it, and it can be killed by
@@ -102,21 +153,15 @@ pub fn run() -> Result<()> {
             continue;
         }
 
-        // Re-check the mute flag about once a second. Cheap stat, no IPC needed,
-        // and it means `clipctl mute` / the GUI / a hotkey all just work.
-        if last_mute_check.elapsed() >= Duration::from_millis(500) {
-            last_mute_check = Instant::now();
-            match state::is_muted() {
-                Ok(true) => {
-                    if !muted_logged {
-                        eprintln!("clipper: muted — ignoring speech (audio still being read)");
-                        muted_logged = true;
-                    }
-                    speech.reset();
-                    continue;
-                }
-                Ok(false) => muted_logged = false,
-                Err(e) => eprintln!("clipper: could not read mute state: {e}"),
+        // Read every chunk even while muted, so the pipe never fills up with
+        // audio captured after you pressed the button.
+        match mute.chunk_action(|| speech.reset()) {
+            ChunkAction::Recognize => {}
+            ChunkAction::Discard => continue,
+            ChunkAction::ReopenCapture => {
+                drop(mic);
+                mic = Mic::start(SAMPLE_RATE as u32, target.as_deref())?;
+                continue;
             }
         }
 
@@ -292,7 +337,68 @@ pub fn hear(path: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::phrase_is_whole_utterance as whole;
+    use super::{ChunkAction, MuteGate, phrase_is_whole_utterance as whole};
+
+    #[test]
+    fn muted_chunks_never_reach_recognition_and_unmute_starts_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("muted");
+        let mut gate = MuteGate::new(flag.clone());
+        let mut resets = 0;
+        let mut accepted = Vec::new();
+        // Chunk 5 can straddle unmute: it started while the flag was still set.
+        for (sample, muted) in [
+            (1, false),
+            (2, true),
+            (3, true),
+            (4, true),
+            (5, false),
+            (6, false),
+        ] {
+            if muted {
+                std::fs::write(&flag, b"").unwrap();
+            } else if flag.exists() {
+                std::fs::remove_file(&flag).unwrap();
+            }
+            if gate.chunk_action(|| resets += 1) == ChunkAction::Recognize {
+                accepted.push(sample);
+            }
+        }
+        assert_eq!(accepted, [1, 6]);
+        assert_eq!(resets, 1);
+    }
+
+    #[test]
+    fn unmute_reopens_capture_instead_of_processing_the_queued_backlog() {
+        use std::collections::VecDeque;
+
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("muted");
+        std::fs::write(&flag, b"").unwrap();
+        let mut gate = MuteGate::new(flag.clone());
+        let mut pipe = VecDeque::from([10, 20, 30]);
+        std::fs::remove_file(flag).unwrap();
+
+        let mut accepted = Vec::new();
+        while let Some(chunk) = pipe.pop_front() {
+            match gate.chunk_action(|| {}) {
+                ChunkAction::Recognize => accepted.push(chunk),
+                ChunkAction::Discard => {}
+                ChunkAction::ReopenCapture => pipe = VecDeque::from([40]),
+            }
+        }
+        assert_eq!(accepted, [40]);
+    }
+
+    #[test]
+    fn unreadable_mute_state_does_not_enable_recognition() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("muted");
+        std::os::unix::fs::symlink(&flag, &flag).unwrap();
+        assert!(flag.try_exists().is_err());
+        let mut gate = MuteGate::new(flag);
+        assert_eq!(gate.chunk_action(|| {}), ChunkAction::Discard);
+    }
 
     #[test]
     fn the_phrase_must_be_the_whole_utterance() {

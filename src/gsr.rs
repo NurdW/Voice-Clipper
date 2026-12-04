@@ -9,6 +9,7 @@
 //! Settings come from the environment (CLIPPER_GSR_*) when set, otherwise from
 //! the state and config files this crate owns.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,7 +53,7 @@ fn known_audio_devices() -> Vec<String> {
 /// 30 seconds and nothing ever recorded. `app:` names are exempt because gsr
 /// tolerates an app that is not running (it makes a silent track); a missing
 /// *device* is fatal.
-fn filter_available(sources: Vec<String>) -> Vec<String> {
+fn filter_available(sources: Vec<String>, roles: &DeviceRoles) -> Vec<String> {
     let known = known_audio_devices();
     // Empty means the probe itself failed; better to pass the list through
     // unchanged than to silently record nothing.
@@ -61,21 +62,25 @@ fn filter_available(sources: Vec<String>) -> Vec<String> {
     }
     let mut kept: Vec<String> = Vec::new();
     for s in sources {
-        let ok = s.starts_with("app:")
-            || s == "default_output"
-            || s == "default_input"
-            || known.iter().any(|k| k == &s);
+        // gsr reports bare names, so `device:speakers_copy` and `speakers_copy`
+        // are the same thing. Comparing them raw dropped every explicitly
+        // prefixed device from the list.
+        let name = device_name(&s);
+        let ok = is_app_selector(&s)
+            || matches!(s.as_str(), "default_output" | "default_input")
+            || known.iter().any(|k| device_name(k) == name);
         if ok {
             kept.push(s);
         } else {
             eprintln!("clipper: skipping audio source '{s}' (not present right now)");
         }
     }
-    // Never lose the microphone: if everything mic-shaped was dropped, fall back
-    // to the raw default input.
+    // Never lose the microphone: if every capture input was dropped, fall back
+    // to the raw default input. An unclassified source might already be a mic,
+    // so only a confirmed desktop source counts as "mic already handled".
     let has_mic = kept
         .iter()
-        .any(|s| s.contains("input") || s.contains("easyeffects") || s.contains("mic"));
+        .any(|s| source_role(s, roles) != Some(AudioRole::Desktop));
     if !has_mic {
         eprintln!("clipper: no microphone source available, using default_input");
         kept.insert(0, "default_input".to_string());
@@ -90,7 +95,19 @@ fn parse_audio_list(txt: &str) -> Vec<String> {
     txt.lines()
         .map(|l| l.split('#').next().unwrap_or("").trim())
         .filter(|l| !l.is_empty())
-        .map(String::from)
+        // One source per line, enforced rather than documented: `a|b` is not a
+        // mix, it is one source in each ear, and a config file that allows it
+        // is a clip with half its audio missing.
+        .filter_map(|l| {
+            if l.contains('|') {
+                eprintln!(
+                    "clipper: ignoring '{l}' — one source per line. `|` does not mix, it puts one source in each ear."
+                );
+                None
+            } else {
+                Some(l.to_string())
+            }
+        })
         .collect()
 }
 
@@ -161,21 +178,103 @@ fn await_device_sources(list: &[String]) {
     }
 }
 
-/// Is this source the microphone (as opposed to game and app sound)?
+/// Which side of the recording a source belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioRole {
+    Mic,
+    Desktop,
+}
+
+/// Device name -> role, taken from PipeWire rather than guessed from the name.
+type DeviceRoles = HashMap<String, AudioRole>;
+
+/// Read the roles out of `pactl --format=json list sources`.
 ///
-/// `easyeffects_source` is a virtual device with no "input" in its name, so it
-/// has to be named; everything else that captures follows PipeWire's
-/// `alsa_input.*` / `default_input` naming.
+/// A source whose `monitor_source` is empty is a real capture input; one that
+/// names a sink is that sink's monitor, which is desktop audio. Naming
+/// conventions are not evidence: `easyeffects_source` is a microphone and
+/// contains neither "input" nor "mic", so the old name match silently treated it
+/// as game sound and the mic toggle did nothing.
+fn parse_device_roles(json: &[u8]) -> DeviceRoles {
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(json).unwrap_or_default();
+    rows.iter()
+        .filter_map(|row| {
+            let name = row["name"].as_str()?;
+            let sink = row["monitor_source"].as_str()?;
+            let role = if sink.is_empty() {
+                AudioRole::Mic
+            } else {
+                AudioRole::Desktop
+            };
+            Some((name.to_owned(), role))
+        })
+        .collect()
+}
+
+fn device_roles() -> DeviceRoles {
+    Command::new("pactl")
+        .args(["--format=json", "list", "sources"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| parse_device_roles(&out.stdout))
+        .unwrap_or_default()
+}
+
+fn is_app_selector(source: &str) -> bool {
+    source.starts_with("app:") || source.starts_with("app-inverse:")
+}
+
+fn device_name(source: &str) -> &str {
+    source.strip_prefix("device:").unwrap_or(source)
+}
+
+/// Role of one source. `None` means PipeWire did not tell us, which is not the
+/// same claim as "this is desktop audio".
+fn source_role(source: &str, roles: &DeviceRoles) -> Option<AudioRole> {
+    match source {
+        "default_input" => Some(AudioRole::Mic),
+        "default_output" => Some(AudioRole::Desktop),
+        s if is_app_selector(s) => Some(AudioRole::Desktop),
+        s => roles.get(device_name(s)).copied(),
+    }
+}
+
+/// Is this source the microphone (as opposed to game and app sound)?
 pub fn is_mic_source(source: &str) -> bool {
-    source == "easyeffects_source" || source.contains("input")
+    source_role(source, &device_roles()) == Some(AudioRole::Mic)
 }
 
 /// Drop the sources the user switched off. Split out from `apply_audio_flags`
 /// so it can be tested without touching the real flag files.
-fn filter_audio(list: Vec<String>, mic: bool, desktop: bool) -> Vec<String> {
-    list.into_iter()
-        .filter(|s| if is_mic_source(s) { mic } else { desktop })
-        .collect()
+///
+/// A source of unknown role is dropped while a switch is off: assuming "desktop"
+/// would keep a microphone that PipeWire merely failed to describe.
+fn filter_audio(
+    list: Vec<String>,
+    mic: bool,
+    desktop: bool,
+    roles: &DeviceRoles,
+) -> Vec<String> {
+    match (mic, desktop) {
+        (true, true) => list,
+        (false, false) => Vec::new(),
+        _ => list
+            .into_iter()
+            .filter(|s| {
+                source_role(s, roles).map_or_else(
+                    || {
+                        eprintln!("clipper: skipping '{s}' (unknown role while an audio switch is off)");
+                        false
+                    },
+                    |role| match role {
+                        AudioRole::Mic => mic,
+                        AudioRole::Desktop => desktop,
+                    },
+                )
+            })
+            .collect(),
+    }
 }
 
 /// Both flags default to on, so with no flag files this returns the list
@@ -185,6 +284,7 @@ pub fn apply_audio_flags(list: Vec<String>) -> Vec<String> {
         list,
         crate::state::gsr_mic_enabled().unwrap_or(true),
         crate::state::gsr_desktop_enabled().unwrap_or(true),
+        &device_roles(),
     )
 }
 
@@ -204,10 +304,16 @@ pub fn apply_audio_flags(list: Vec<String>) -> Vec<String> {
 pub fn audio_list() -> Vec<String> {
     let configured = configured_list();
     if configured.is_empty() {
-        default_audio()
-    } else {
-        apply_audio_flags(filter_available(configured))
+        return default_audio();
     }
+    // Roles are resolved once and shared: each call shells out to pactl.
+    let roles = device_roles();
+    filter_audio(
+        filter_available(configured, &roles),
+        crate::state::gsr_mic_enabled().unwrap_or(true),
+        crate::state::gsr_desktop_enabled().unwrap_or(true),
+        &roles,
+    )
 }
 
 /// Nothing configured: desktop and mic as two separate tracks rather than one
@@ -522,40 +628,91 @@ mod tests {
         ));
     }
 
+    /// Stand-in for `pactl list sources`: a source with an empty monitor is a
+    /// capture input, a monitor of a sink is desktop sound.
+    fn roles() -> DeviceRoles {
+        [
+            ("easyeffects_source", AudioRole::Mic),
+            (
+                "alsa_input.pci-0000_09_00.4.analog-stereo",
+                AudioRole::Mic,
+            ),
+            (
+                "alsa_output.pci-0000_09_00.4.analog-stereo.monitor",
+                AudioRole::Desktop,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, role)| (name.to_string(), role))
+        .collect()
+    }
+
     #[test]
     fn mic_sources_are_told_apart_from_desktop_sound() {
-        assert!(is_mic_source("easyeffects_source"));
-        assert!(is_mic_source("default_input"));
-        assert!(is_mic_source(
-            "alsa_input.pci-0000_09_00.4.analog-stereo",
-        ));
-        assert!(!is_mic_source("default_output"));
-        assert!(!is_mic_source("app:cs2"));
-        assert!(!is_mic_source("app:discord"));
+        let r = roles();
+        assert_eq!(source_role("easyeffects_source", &r), Some(AudioRole::Mic));
+        assert_eq!(source_role("default_input", &r), Some(AudioRole::Mic));
+        assert_eq!(
+            source_role("alsa_input.pci-0000_09_00.4.analog-stereo", &r),
+            Some(AudioRole::Mic)
+        );
+        assert_eq!(
+            source_role("default_output", &r),
+            Some(AudioRole::Desktop)
+        );
+        assert_eq!(source_role("app:cs2", &r), Some(AudioRole::Desktop));
+        assert_eq!(source_role("app:discord", &r), Some(AudioRole::Desktop));
         // A monitor of an *output* is still desktop sound, despite the name.
-        assert!(!is_mic_source(
-            "alsa_output.pci-0000_09_00.4.analog-stereo.monitor"
-        ));
+        assert_eq!(
+            source_role(
+                "alsa_output.pci-0000_09_00.4.analog-stereo.monitor",
+                &r
+            ),
+            Some(AudioRole::Desktop)
+        );
+        // Unknown is not the same claim as desktop: a switch that is off must
+        // not keep a device PipeWire merely failed to describe.
+        assert_eq!(source_role("mystery_device", &r), None);
+    }
+
+    #[test]
+    fn device_roles_come_from_the_monitor_field_not_the_name() {
+        let json = br#"[
+            {"name":"easyeffects_source","monitor_source":""},
+            {"name":"alsa_output.analog.monitor","monitor_source":"alsa_output.analog"}
+        ]"#;
+        let r = parse_device_roles(json);
+        assert_eq!(r.get("easyeffects_source"), Some(&AudioRole::Mic));
+        assert_eq!(
+            r.get("alsa_output.analog.monitor"),
+            Some(&AudioRole::Desktop)
+        );
+        // A half-dead pactl returning garbage must not be read as "no devices".
+        assert!(parse_device_roles(b"not json").is_empty());
     }
 
     #[test]
     fn audio_flags_drop_only_the_side_they_control() {
+        let r = roles();
         let all: Vec<String> = ["app:cs2", "app:discord", "easyeffects_source", "default_output"]
             .into_iter()
             .map(String::from)
             .collect();
 
         // Both on is the default and drops nothing.
-        assert_eq!(filter_audio(all.clone(), true, true).len(), 4);
+        assert_eq!(filter_audio(all.clone(), true, true, &r).len(), 4);
         // Mic off still records the game and Discord.
         assert_eq!(
-            filter_audio(all.clone(), false, true),
+            filter_audio(all.clone(), false, true, &r),
             vec!["app:cs2", "app:discord", "default_output"]
         );
         // Desktop off leaves the mic alone.
-        assert_eq!(filter_audio(all.clone(), true, false), vec!["easyeffects_source"]);
+        assert_eq!(
+            filter_audio(all.clone(), true, false, &r),
+            vec!["easyeffects_source"]
+        );
         // Both off hands gsr no -a flag at all, which is silent video.
-        assert!(filter_audio(all, false, false).is_empty());
+        assert!(filter_audio(all, false, false, &r).is_empty());
     }
 
     #[test]

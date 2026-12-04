@@ -22,9 +22,10 @@ Wayland.
                                                         gpu-screen-recorder ──▶ clips
 ```
 
-GPU Screen Recorder records each audio source on its own track, so your mic can
-be muted or levelled independently of game sound in any editor — the same
-multitrack result OBS is used for, at a fraction of the capture overhead.
+GPU Screen Recorder *is* the buffer: it holds the last few minutes of capture in
+RAM and writes a clip when it is told to. It records each audio source on its
+own track, so your mic can be muted or levelled independently of game sound in
+any editor.
 
 ## Layout
 

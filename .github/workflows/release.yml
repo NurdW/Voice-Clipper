@@ -11,6 +11,8 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # Manual runs test the whole pipeline except the release upload.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -28,7 +30,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config curl unzip zsync cmake \
-            sox autoconf automake libtool \
+            sox gfortran autoconf automake libtool \
             libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev \
             libwayland-dev libwayland-client0 libegl1
@@ -40,7 +42,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build-vosk/libvosk.so
-          key: libvosk-0.3.50-kaldi93ef0019-ubuntu2204-v2
+          key: libvosk-0.3.50-kaldi93ef0019-ubuntu2204-v3
 
       - name: Build libvosk from source
         # The app links libvosk dynamically (see build.rs) and uses APIs newer
@@ -57,7 +59,15 @@ jobs:
           # Kaldi's dependency check insists on a binary NAMED python2.7 but
           # nothing in the library build actually runs it; a symlink satisfies it.
           sudo ln -sf "$(command -v python3)" /usr/local/bin/python2.7
-          (cd kaldi/tools && ./extras/install_openblas.sh && make -j"$(nproc)" openfst)
+          # Same OpenBLAS the kaldi script wants (0.3.20, static, single-thread),
+          # fetched by hand: the script predates OpenBLAS changing GitHub
+          # accounts and greps for a tarball directory name that no longer
+          # exists. The old xianyi/ URL still redirects and unpacks cleanly.
+          (cd kaldi/tools \
+            && curl -fsLo ob.tar.gz https://github.com/xianyi/OpenBLAS/archive/refs/tags/v0.3.20.tar.gz \
+            && mkdir -p OpenBLAS && tar xzf ob.tar.gz -C OpenBLAS --strip-components=1 \
+            && make -C OpenBLAS PREFIX="$PWD/OpenBLAS/install" DYNAMIC_ARCH=1 USE_LOCKING=1 USE_THREAD=0 -j"$(nproc)" all install \
+            && make -j"$(nproc)" openfst)
           (cd kaldi/src && ./configure --use-cuda=no && make -j"$(nproc)" depend && make -j"$(nproc)" online2 lm rnnlm)
           (cd vosk-api-0.3.50/src && make KALDI_ROOT=../../kaldi)
           cp vosk-api-0.3.50/src/libvosk.so libvosk.so
@@ -77,12 +87,14 @@ jobs:
 
       - name: Package AppImage
         env:
-          VERSION: ${GITHUB_REF_NAME#v}
+          # Empty on workflow_dispatch; the script then reads Cargo.toml.
+          VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
           VOSK_LIB: /usr/local/lib/libvosk.so
           UPDATE_INFO: gh-releases-zsync|${{ github.repository_owner }}|Voice-Clipper|latest|Voice-Clipper-x86_64.AppImage.zsync
         run: bash packaging/appimage/build-appimage.sh
 
       - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |

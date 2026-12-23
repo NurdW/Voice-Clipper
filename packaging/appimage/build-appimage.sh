@@ -17,6 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 VERSION="${VERSION:-$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)}"
+VERSION="${VERSION#v}"
 OUT_DIR="${OUT_DIR:-dist}"
 # appimagetool insists on absolute paths.
 APPDIR="$PWD/$OUT_DIR/Voice-Clipper.AppDir"

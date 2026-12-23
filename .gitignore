@@ -1,6 +1,9 @@
 # Build output
 /target
 
+# AppImage packaging output (packaging/appimage/build-appimage.sh)
+/dist
+
 # Generated, but committed on purpose: gui/src/main.rs embeds it with
 # include_bytes!, so a clone must be able to build without ImageMagick
 # installed. install.sh regenerates it from assets/voice-clipper.png when

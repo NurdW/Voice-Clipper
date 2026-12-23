@@ -1,0 +1,67 @@
+# Publishes an AppImage on every version tag.
+#
+# Flow: push a tag like v2.2.3 -> this builds on Ubuntu (old glibc, so the
+# AppImage runs on most distros) -> attaches Voice-Clipper-x86_64.AppImage
+# and its .zsync update file to the GitHub Release for that tag.
+#
+# The .zsync file + the embedded gh-releases-zsync info is what lets
+# appimageupdatetool (and AppImageLauncher) self-update the AppImage.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    # Older runner image = older glibc = the AppImage keeps working on older
+    # distros. Do not "modernise" this without checking glibc targets.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl unzip zsync \
+            libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev \
+            libwayland-dev libwayland-client0 libegl1
+
+      - name: Fetch libvosk
+        # The app links libvosk dynamically (see build.rs). Fedora ships it as
+        # vosk-api-devel; on Ubuntu CI we drop the upstream prebuilt into
+        # /usr/local/lib so the linker finds it.
+        run: |
+          set -euo pipefail
+          V=0.3.45
+          curl -fLO "https://github.com/alphacep/vosk-api/releases/download/v${V}/vosk-linux-x86_64-${V}.zip"
+          unzip -q "vosk-linux-x86_64-${V}.zip" -d vosk
+          find vosk -name libvosk.so -exec sudo cp {} /usr/local/lib/ \;
+          sudo ldconfig
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package AppImage
+        env:
+          VERSION: ${GITHUB_REF_NAME#v}
+          VOSK_LIB: /usr/local/lib/libvosk.so
+          UPDATE_INFO: gh-releases-zsync|${{ github.repository_owner }}|Voice-Clipper|latest|Voice-Clipper-x86_64.AppImage.zsync
+        run: bash packaging/appimage/build-appimage.sh
+
+      - name: Attach to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/Voice-Clipper-x86_64.AppImage
+            dist/Voice-Clipper-x86_64.AppImage.zsync
+          # If the tag has no release yet, make one with the tag name as title.
+          make_latest: true

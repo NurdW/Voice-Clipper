@@ -68,6 +68,32 @@ Environment overrides, all optional: `CLIPPER_GSR_DIR`, `CLIPPER_GSR_SECONDS`,
 without it, default 30), `CLIPPER_DEBUG_JSON=1` (log Vosk's raw JSON, for when the
 recogniser's output is the mystery).
 
+## Install via AppImage (no build)
+
+Every release ships `Voice-Clipper-x86_64.AppImage` on the
+[releases page](https://github.com/NurdW/Voice-Clipper/releases) — one file,
+no install step:
+
+```bash
+chmod +x Voice-Clipper-x86_64.AppImage
+./Voice-Clipper-x86_64.AppImage        # the power-button window
+```
+
+`clipctl` is inside the AppImage too (`./Voice-Clipper-x86_64.AppImage --appimage-mount`
+then use `usr/bin/clipctl`, or run the AppImage from a shell and call the
+mounted path). The AppImage bundles the binaries and `libvosk`; it does NOT
+bundle `gpu-screen-recorder`, `pw-record` or `ffmpeg` — those must talk to your
+running display server and PipeWire, so they stay host packages (see the
+`dnf` line below). The always-on listener is still a systemd user service you
+set up yourself; the AppImage is the GUI plus the CLI.
+
+Updates: the AppImage carries self-update metadata, so
+`appimageupdatetool Voice-Clipper-x86_64.AppImage` (or AppImageLauncher's
+update prompt) fetches the newest release by itself.
+
+To build the AppImage yourself: `cargo build --release` then
+`bash packaging/appimage/build-appimage.sh` (output in `dist/`).
+
 ## Build and test
 
 ```bash

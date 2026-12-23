@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# AppImage entry point: make the bundled libvosk findable, then start the GUI.
+# clipctl is also inside the AppImage (usr/bin/clipctl) for terminal use.
+set -u
+HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# eframe never passes an app id to winit, so on Wayland the window has no
+# app_id and never groups in the taskbar; run it on X11 so WM_CLASS matches
+# the desktop file. Same tradeoff as desktop/voice-clipper.desktop.
+exec env -u WAYLAND_DISPLAY "$HERE/usr/bin/voice-clipper" "$@"

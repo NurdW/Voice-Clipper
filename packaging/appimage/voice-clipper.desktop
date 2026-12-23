@@ -1,0 +1,15 @@
+# Desktop entry shipped INSIDE the AppImage.
+# Kept separate from desktop/voice-clipper.desktop: that one is for the
+# install.sh flow (autostart, @HOME@ substitution, per-machine monitor
+# position); this one must be machine-independent, so no VOICE_CLIPPER_POS.
+[Desktop Entry]
+Type=Application
+Name=Voice Clipper
+GenericName=Game clip recorder
+Comment=Say a phrase and the last minutes of gameplay are saved to disk
+Exec=voice-clipper
+Icon=voice-clipper
+Terminal=false
+Categories=AudioVideo;Audio;Video;
+StartupWMClass=voice-clipper
+X-AppImage-Comment=Voice-triggered game clipping for Linux, fully offline

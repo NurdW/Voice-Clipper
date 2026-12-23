@@ -42,7 +42,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build-vosk/libvosk.so
-          key: libvosk-0.3.50-kaldi93ef0019-openblas0.3.28-ubuntu2204-v1
+          key: libvosk-0.3.50-kaldi93ef0019-openblas0.3.23-ubuntu2204-v1
 
       - name: Build libvosk from source
         # The app links libvosk dynamically (see build.rs) and uses APIs newer
@@ -59,11 +59,13 @@ jobs:
           # Kaldi's dependency check insists on a binary NAMED python2.7 but
           # nothing in the library build actually runs it; a symlink satisfies it.
           sudo ln -sf "$(command -v python3)" /usr/local/bin/python2.7
-          # Static single-thread OpenBLAS, fetched by hand: kaldi's own script
-          # predates OpenBLAS changing GitHub accounts, and its pinned 0.3.20
-          # does not compile with the runner's newer gcc (getarch_2nd errors).
+          # Static single-thread OpenBLAS, fetched by hand. Kaldi's own script
+          # predates OpenBLAS changing GitHub accounts; 0.3.20 (its pin) does
+          # not compile with the runner's gcc (getarch_2nd errors), and 0.3.24+
+          # changed LAPACK prototypes in a way kaldi's cblas-wrappers.h cannot
+          # compile against. 0.3.23 is the window that works for both.
           (cd kaldi/tools \
-            && curl -fsLo ob.tar.gz https://github.com/xianyi/OpenBLAS/archive/refs/tags/v0.3.28.tar.gz \
+            && curl -fsLo ob.tar.gz https://github.com/xianyi/OpenBLAS/archive/refs/tags/v0.3.23.tar.gz \
             && mkdir -p OpenBLAS && tar xzf ob.tar.gz -C OpenBLAS --strip-components=1 \
             && mkdir -p OpenBLAS && tar xzf ob.tar.gz -C OpenBLAS --strip-components=1 \
             && make -C OpenBLAS PREFIX="$PWD/OpenBLAS/install" DYNAMIC_ARCH=1 USE_LOCKING=1 USE_THREAD=0 -j"$(nproc)" all install \

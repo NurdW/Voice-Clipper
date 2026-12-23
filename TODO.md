@@ -35,9 +35,14 @@
   appimagetool (it fails cryptically otherwise), and sets
   `APPIMAGELAUNCHER_DISABLE=1` so a desktop AppImageLauncher (binfmt) does
   not hijack the tool mid-build.
-- CI links against the upstream prebuilt libvosk 0.3.45 (alphacep/vosk-api
-  releases); local Fedora builds use the distro `vosk-api-devel`. The FFI in
-  `src/vosk.rs` only uses long-stable calls, so the version skew is fine.
+- Upstream stopped shipping prebuilt libvosk after 0.3.45, and the app needs
+  0.3.50 APIs (`vosk_recognizer_set_endpointer_delays`), so CI BUILDS libvosk
+  from source (alphacep/vosk-api 0.3.50 + the alphacep/kaldi pin Fedora uses,
+  `make openfst openblas` then `make online2 lm rnnlm`). Cached in
+  actions/cache keyed `libvosk-0.3.50-kaldi93ef0019-ubuntu2204-v1`; first
+  release after a cache miss takes ~30 extra minutes. Local Fedora builds use
+  the distro `vosk-api-devel`. The FFI in `src/vosk.rs` only uses long-stable
+  calls, so version skew is fine.
 - The AppImage desktop entry (`packaging/appimage/voice-clipper.desktop`)
   is deliberately separate from `desktop/voice-clipper.desktop`: the latter
   has `@HOME@` substitution and a per-machine `VOICE_CLIPPER_POS`.

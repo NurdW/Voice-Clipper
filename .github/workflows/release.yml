@@ -27,22 +27,39 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config curl unzip zsync \
+            build-essential pkg-config curl unzip zsync cmake \
             libx11-xcb-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev \
             libwayland-dev libwayland-client0 libegl1
 
-      - name: Fetch libvosk
-        # The app links libvosk dynamically (see build.rs). Fedora ships it as
-        # vosk-api-devel; on Ubuntu CI we drop the upstream prebuilt into
-        # /usr/local/lib so the linker finds it.
+      - name: Restore libvosk cache
+        # Building Kaldi is the slow part of this pipeline; cache the result.
+        # Bump the key's version suffix if the recipe below changes.
+        id: voskcache
+        uses: actions/cache@v4
+        with:
+          path: build-vosk/libvosk.so
+          key: libvosk-0.3.50-kaldi93ef0019-ubuntu2204-v1
+
+      - name: Build libvosk from source
+        # The app links libvosk dynamically (see build.rs) and uses APIs newer
+        # than the last prebuilt binary upstream ships (0.3.45), so build it
+        # from source — same recipe and Kaldi pin as the Fedora package.
+        if: steps.voskcache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          V=0.3.45
-          curl -fLO "https://github.com/alphacep/vosk-api/releases/download/v${V}/vosk-linux-x86_64-${V}.zip"
-          unzip -q "vosk-linux-x86_64-${V}.zip" -d vosk
-          find vosk -name libvosk.so -exec sudo cp {} /usr/local/lib/ \;
-          sudo ldconfig
+          mkdir -p build-vosk && cd build-vosk
+          curl -fLo vosk.tar.gz https://github.com/alphacep/vosk-api/archive/v0.3.50.tar.gz
+          curl -fLo kaldi.tar.gz https://github.com/alphacep/kaldi/archive/93ef0019b847272a239fbb485ef97f29feb1d587.tar.gz
+          tar xzf vosk.tar.gz && tar xzf kaldi.tar.gz
+          mv kaldi-93ef0019b847272a239fbb485ef97f29feb1d587 kaldi
+          (cd kaldi/tools && make -j"$(nproc)" openfst openblas)
+          (cd kaldi/src && ./configure --use-cuda=no && make -j"$(nproc)" depend && make -j"$(nproc)" online2 lm rnnlm)
+          (cd vosk-api-0.3.50/src && make KALDI_ROOT=../../kaldi)
+          cp vosk-api-0.3.50/src/libvosk.so libvosk.so
+
+      - name: Install libvosk
+        run: sudo install -m 755 build-vosk/libvosk.so /usr/local/lib/libvosk.so && sudo ldconfig
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

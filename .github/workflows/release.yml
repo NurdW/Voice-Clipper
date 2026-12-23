@@ -68,7 +68,9 @@ jobs:
             && mkdir -p OpenBLAS && tar xzf ob.tar.gz -C OpenBLAS --strip-components=1 \
             && make -C OpenBLAS PREFIX="$PWD/OpenBLAS/install" DYNAMIC_ARCH=1 USE_LOCKING=1 USE_THREAD=0 -j"$(nproc)" all install \
             && make -j"$(nproc)" openfst)
-          (cd kaldi/src && ./configure --use-cuda=no && make -j"$(nproc)" depend && make -j"$(nproc)" online2 lm rnnlm)
+          # --mathlib=OPENBLAS: kaldi's configure defaults to MKL, which is
+          # not installed; OPENBLAS points it at tools/OpenBLAS/install above.
+          (cd kaldi/src && ./configure --use-cuda=no --mathlib=OPENBLAS && make -j"$(nproc)" depend && make -j"$(nproc)" online2 lm rnnlm)
           (cd vosk-api-0.3.50/src && make KALDI_ROOT=../../kaldi)
           cp vosk-api-0.3.50/src/libvosk.so libvosk.so
 

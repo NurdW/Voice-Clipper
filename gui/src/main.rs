@@ -84,20 +84,7 @@ impl PowerApp {
         match clipper::state::set_gsr_seconds(secs) {
             Ok(()) => {
                 self.gsr_secs = secs;
-                // Only claim a restart if the recorder really came back as a
-                // different process. `start()` happily returns the pid of one
-                // that is still running, so trusting `is_ok()` would let the
-                // status say "restarted" while the old length stayed live.
-                let outcome = match clipper::gsr::pid() {
-                    None => "",
-                    Some(previous) => {
-                        clipper::gsr::stop().ok();
-                        match clipper::gsr::start() {
-                            Ok(new_pid) if new_pid != previous => " (recorder restarted)",
-                            _ => " (applies when GSR next starts)",
-                        }
-                    }
-                };
+                let outcome = clipper::gsr::restart_for_new_settings();
                 self.gsr_running = clipper::gsr::pid().is_some();
                 self.set_status(format!(
                     "GSR clip length set to {}{outcome}",
@@ -134,32 +121,20 @@ impl PowerApp {
     /// Choose which audio goes on the recording. gsr picks its sources when it
     /// launches, so a live recorder has to restart for this to take effect.
     fn apply_gsr_audio(&mut self, mic: bool, desktop: bool) {
-        let saved = clipper::state::set_gsr_mic(mic)
-            .and_then(|_| clipper::state::set_gsr_desktop(desktop));
+        let saved =
+            clipper::state::set_gsr_mic(mic).and_then(|_| clipper::state::set_gsr_desktop(desktop));
         if let Err(e) = saved {
             self.set_status(format!("could not save audio setting: {e:#}"));
             return;
         }
         self.mic_on = mic;
         self.desktop_on = desktop;
-        let outcome = match clipper::gsr::pid() {
-            None => "",
-            Some(previous) => match clipper::gsr::stop().and_then(|_| clipper::gsr::start()) {
-                Ok(new_pid) if new_pid != previous => " (recorder restarted)",
-                _ => " (applies when GSR next starts)",
-            },
-        };
+        let outcome = clipper::gsr::restart_for_new_settings();
         self.gsr_running = clipper::gsr::pid().is_some();
-        self.set_status(format!("audio: {}{outcome}", Self::audio_label(mic, desktop)));
-    }
-
-    fn audio_label(mic: bool, desktop: bool) -> &'static str {
-        match (mic, desktop) {
-            (true, true) => "mic + desktop",
-            (true, false) => "mic only",
-            (false, true) => "desktop only",
-            (false, false) => "none (silent video)",
-        }
+        self.set_status(format!(
+            "audio: {}{outcome}",
+            clipper::state::audio_label(mic, desktop)
+        ));
     }
 
     /// One button, two jobs: if GPU Screen Recorder is not running, start its
@@ -208,7 +183,10 @@ fn clapper(painter: &egui::Painter, r: Rect, color: Color32) {
 
     // Board body.
     painter.rect_filled(
-        Rect::from_min_max(Pos2::new(left, body_top), Pos2::new(left + s, top + s * 0.95)),
+        Rect::from_min_max(
+            Pos2::new(left, body_top),
+            Pos2::new(left + s, top + s * 0.95),
+        ),
         2.0,
         color,
     );
@@ -238,10 +216,7 @@ fn clapper(painter: &egui::Painter, r: Rect, color: Color32) {
         let x1 = x0 + s * 0.13;
         let y1 = stick_bottom_left.y - tilt * (f + 0.13);
         painter.line_segment(
-            [
-                Pos2::new(x0, y0),
-                Pos2::new(x1, y1 - s * 0.22),
-            ],
+            [Pos2::new(x0, y0), Pos2::new(x1, y1 - s * 0.22)],
             Stroke::new(s * 0.10, slash),
         );
     }
@@ -295,8 +270,11 @@ fn caret_button(ui: &mut egui::Ui, up: bool) -> egui::Response {
             Pos2::new(c.x, c.y + half_h),
         ]
     };
-    ui.painter()
-        .add(Shape::convex_polygon(tri, Color32::from_gray(190), Stroke::NONE));
+    ui.painter().add(Shape::convex_polygon(
+        tri,
+        Color32::from_gray(190),
+        Stroke::NONE,
+    ));
     btn
 }
 
@@ -321,7 +299,10 @@ fn side_button(
     clapper(
         ui.painter(),
         Rect::from_min_size(
-            Pos2::new(btn.rect.min.x + GLYPH_PAD, btn.rect.center().y - GLYPH_W / 2.0),
+            Pos2::new(
+                btn.rect.min.x + GLYPH_PAD,
+                btn.rect.center().y - GLYPH_W / 2.0,
+            ),
             Vec2::new(GLYPH_W, GLYPH_W),
         ),
         glyph,
@@ -346,10 +327,12 @@ fn arc_points(center: Pos2, radius: f32, a_min: f32, a_max: f32, steps: usize) -
 impl eframe::App for PowerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Re-read state periodically: the hotkey or `clipctl mute` may have
-        // changed it while this window was just sitting here.
-        let fresh = clipper::state::is_muted().ok();
-        if self.flash <= 0.0 && fresh.is_some_and(|m| m != self.muted) {
-            self.muted = fresh.unwrap_or(self.muted);
+        // changed it while this window was just sitting here. Skip the refresh
+        // during the click flash so the button does not flicker mid-animation.
+        if self.flash <= 0.0
+            && let Ok(m) = clipper::state::is_muted()
+        {
+            self.muted = m;
         }
         self.flash = (self.flash - 0.08).max(0.0);
         self.status_age += 0.4;
@@ -416,8 +399,9 @@ impl eframe::App for PowerApp {
                 }
                 if response.has_focus() {
                     // Space/Enter toggle too, so the button is keyboard usable.
-                    let press =
-                        ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter));
+                    let press = ui.input(|i| {
+                        i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter)
+                    });
                     if press {
                         self.toggle();
                     }
@@ -430,7 +414,11 @@ impl eframe::App for PowerApp {
                 let ring_stroke = Stroke::new(7.0_f32, live);
 
                 // Soft disc behind the symbol so the button reads as pressable.
-                painter.circle_filled(center, size.x * 0.46, live.linear_multiply(0.15 + 0.35 * self.flash));
+                painter.circle_filled(
+                    center,
+                    size.x * 0.46,
+                    live.linear_multiply(0.15 + 0.35 * self.flash),
+                );
                 painter.circle_stroke(
                     center,
                     size.x * 0.46,
@@ -454,10 +442,14 @@ impl eframe::App for PowerApp {
 
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(if on { "Clipper Enabled" } else { "Clipper Disabled" })
-                        .size(18.0)
-                        .color(live)
-                        .strong(),
+                    egui::RichText::new(if on {
+                        "Clipper Enabled"
+                    } else {
+                        "Clipper Disabled"
+                    })
+                    .size(18.0)
+                    .color(live)
+                    .strong(),
                 );
 
                 ui.add_space(10.0);
@@ -527,35 +519,29 @@ impl eframe::App for PowerApp {
                             }
                             ui.separator();
                             let mut on = self.gsr_auto;
-                            let cb = ui
-                                .checkbox(&mut on, "keep GSR buffer on")
-                                .on_hover_text(
-                                    "On: GPU Screen Recorder runs all the time, from login,\n\
+                            let cb = ui.checkbox(&mut on, "keep GSR buffer on").on_hover_text(
+                                "On: GPU Screen Recorder runs all the time, from login,\n\
                                      and the listener restarts it if it ever dies.\n\
                                      Off: it only runs while you start it by hand.",
-                                );
+                            );
                             if cb.changed() {
                                 self.set_keep_gsr(on);
                             }
                             ui.separator();
                             ui.label(egui::RichText::new("Record audio").weak().small());
                             let mut mic = self.mic_on;
-                            let mcb = ui
-                                .checkbox(&mut mic, "microphone")
-                                .on_hover_text(
-                                    "Off: your voice is not on the clip.\n\
+                            let mcb = ui.checkbox(&mut mic, "microphone").on_hover_text(
+                                "Off: your voice is not on the clip.\n\
                                      Game and app audio are unaffected.",
-                                );
+                            );
                             if mcb.changed() {
                                 self.apply_gsr_audio(mic, self.desktop_on);
                             }
                             let mut desk = self.desktop_on;
-                            let dcb = ui
-                                .checkbox(&mut desk, "game / desktop")
-                                .on_hover_text(
-                                    "Off: no game or app sound on the clip.\n\
+                            let dcb = ui.checkbox(&mut desk, "game / desktop").on_hover_text(
+                                "Off: no game or app sound on the clip.\n\
                                      With both off the clip is silent video.",
-                                );
+                            );
                             if dcb.changed() {
                                 self.apply_gsr_audio(self.mic_on, desk);
                             }
@@ -582,11 +568,11 @@ impl eframe::App for PowerApp {
                         self.status.as_str(),
                         "gsr clip saved" | "gsr recording started" | "gsr stopped"
                     );
-                    ui.label(
-                        egui::RichText::new(&self.status)
-                            .size(12.0)
-                            .color(if ok { GREEN } else { RED }),
-                    );
+                    ui.label(egui::RichText::new(&self.status).size(12.0).color(if ok {
+                        GREEN
+                    } else {
+                        RED
+                    }));
                 }
 
                 ui.add_space(8.0);
@@ -616,7 +602,11 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    eframe::run_native("Voice Clipper", options, Box::new(|_cc| Ok(Box::new(PowerApp::new()))))
+    eframe::run_native(
+        "Voice Clipper",
+        options,
+        Box::new(|_cc| Ok(Box::new(PowerApp::new()))),
+    )
 }
 
 /// Where to open the window, from `VOICE_CLIPPER_POS="x,y"`.

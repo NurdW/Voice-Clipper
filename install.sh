@@ -3,7 +3,7 @@
 # Build clipper and wire it up for your user account. No sudo required —
 # everything lands in ~/.local/bin, ~/.config/systemd/user, ~/.config/autostart.
 #
-# Undo:  bash uninstall.sh   (or see the notes at the bottom of this file)
+# Undo:  see the notes at the bottom of this file (there is no uninstall.sh).
 set -euo pipefail
 cd "$(dirname "$0")"
 

@@ -20,7 +20,7 @@ pub fn sound_file() -> Result<PathBuf, anyhow::Error> {
         }
     }
     anyhow::bail!(
-        "no clip sound in {} (expected clip.wav / .mp3 / .ogg)",
+        "no clip sound in {} (expected clip.wav / .mp3 / .ogg / .m4a)",
         dir.display()
     )
 }
@@ -31,25 +31,27 @@ pub fn play() -> anyhow::Result<()> {
     let path = sound_file()?;
     // pw-play is the native PipeWire player; paplay is the Pulse-compatible
     // fallback. Either is fine; both are on Fedora's pipewire-utils.
-    let mut spawned = None;
     for player in ["pw-play", "paplay", "ffplay"] {
         let mut cmd = Command::new(player);
         if player == "ffplay" {
             cmd.args(["-hide_banner", "-loglevel", "error", "-nodisp", "-autoexit"]);
         }
-        let result = cmd
+        let spawned = cmd
             .arg(&path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
-        if result.is_ok() {
-            spawned = Some(player);
-            break;
+        if let Ok(mut child) = spawned {
+            // Reap the player in a detached thread: the listener runs for days
+            // and never waits on its children, so every finished player would
+            // otherwise sit as a zombie for the life of the session — one per
+            // clip.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Ok(());
         }
     }
-    match spawned {
-        Some(_player) => Ok(()),
-        None => anyhow::bail!("no audio player found (tried pw-play, paplay, ffplay)"),
-    }
+    anyhow::bail!("no audio player found (tried pw-play, paplay, ffplay)")
 }

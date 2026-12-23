@@ -85,6 +85,12 @@ impl MuteGate {
         }
         ChunkAction::Discard
     }
+
+    /// Re-arm after a failed reopen so the next chunk retries instead of
+    /// recognising audio that was captured while muted.
+    fn retry_reopen(&mut self) {
+        self.muted = true;
+    }
 }
 
 pub fn run() -> Result<()> {
@@ -98,7 +104,10 @@ pub fn run() -> Result<()> {
         model.display()
     );
     let mut speech = Speech::new(&model, SAMPLE_RATE, &grammar)?;
-    eprintln!("clipper: listening. {} phrases armed. Ctrl-C to stop.", phrases.len());
+    eprintln!(
+        "clipper: listening. {} phrases armed. Ctrl-C to stop.",
+        phrases.len()
+    );
     for p in &phrases {
         eprintln!("  • {p}");
     }
@@ -149,7 +158,14 @@ pub fn run() -> Result<()> {
             }
             eprintln!("clipper: mic dropped ({e}); restarting capture");
             sleep(Duration::from_millis(500));
-            mic = Mic::start(SAMPLE_RATE as u32, target.as_deref())?;
+            // A failing restart must not take the listener down with it: the
+            // dead handle stays, and the next read error tries again in half a
+            // second. Dying here would reload the whole model just because
+            // PipeWire blinked.
+            match Mic::start(SAMPLE_RATE as u32, target.as_deref()) {
+                Ok(m) => mic = m,
+                Err(e) => eprintln!("clipper: capture restart failed ({e:#}); will keep trying"),
+            }
             continue;
         }
 
@@ -159,8 +175,19 @@ pub fn run() -> Result<()> {
             ChunkAction::Recognize => {}
             ChunkAction::Discard => continue,
             ChunkAction::ReopenCapture => {
-                drop(mic);
-                mic = Mic::start(SAMPLE_RATE as u32, target.as_deref())?;
+                // Start the replacement before dropping the old pipe. If it
+                // cannot start, the gate re-arms: the backlog in the old pipe
+                // was captured while muted and must not be recognised.
+                match Mic::start(SAMPLE_RATE as u32, target.as_deref()) {
+                    Ok(m) => {
+                        drop(mic);
+                        mic = m;
+                    }
+                    Err(e) => {
+                        eprintln!("clipper: could not reopen capture after unmute: {e:#}");
+                        mute.retry_reopen();
+                    }
+                }
                 continue;
             }
         }
@@ -277,12 +304,15 @@ pub fn hear(path: &str) -> Result<()> {
     let mut speech = Speech::new(&model, SAMPLE_RATE, &build_grammar(&phrases))?;
 
     let mut child = StdCommand::new("ffmpeg")
-        .args(["-v", "error", "-i", path, "-f", "s16le", "-ac", "1", "-ar", "16000", "pipe:1"])
+        .args([
+            "-v", "error", "-i", path, "-f", "s16le", "-ac", "1", "-ar", "16000", "pipe:1",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| anyhow::anyhow!("could not run ffmpeg (install it, or feed a 16 kHz mono WAV): {e}"))?
-        ;
+        .map_err(|e| {
+            anyhow::anyhow!("could not run ffmpeg (install it, or feed a 16 kHz mono WAV): {e}")
+        })?;
     let mut stdout = child.stdout.take().expect("ffmpeg stdout pipe");
 
     let mut buf = vec![0i16; CHUNK_SAMPLES];
@@ -292,8 +322,9 @@ pub fn hear(path: &str) -> Result<()> {
     loop {
         let bytes = {
             use std::io::Read;
-            let slice =
-                unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 2) };
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 2)
+            };
             match stdout.read(slice) {
                 Ok(n) if n > 0 => n / 2,
                 _ => break,
@@ -306,7 +337,11 @@ pub fn hear(path: &str) -> Result<()> {
             }
             heard_any = true;
             let hit = phrases.iter().find(|p| phrase_is_whole_utterance(&text, p));
-            println!("heard: {text}{}", hit.map(|h| format!("   → MATCH \"{h}\"")).unwrap_or_default());
+            println!(
+                "heard: {text}{}",
+                hit.map(|h| format!("   → MATCH \"{h}\""))
+                    .unwrap_or_default()
+            );
             if let Some(h) = hit {
                 matched.push(h.clone());
             }
@@ -318,7 +353,11 @@ pub fn hear(path: &str) -> Result<()> {
     if !tail.is_empty() {
         heard_any = true;
         let hit = phrases.iter().find(|p| phrase_is_whole_utterance(&tail, p));
-        println!("heard: {tail}{}", hit.map(|h| format!("   → MATCH \"{h}\"")).unwrap_or_default());
+        println!(
+            "heard: {tail}{}",
+            hit.map(|h| format!("   → MATCH \"{h}\""))
+                .unwrap_or_default()
+        );
         if let Some(h) = hit {
             matched.push(h.clone());
         }
@@ -330,7 +369,10 @@ pub fn hear(path: &str) -> Result<()> {
     } else if matched.is_empty() {
         println!("no phrase matched. Your phrases: {}", phrases.join(" | "));
     } else {
-        println!("{} phrase(s) matched — a live clip would have fired.", matched.len());
+        println!(
+            "{} phrase(s) matched — a live clip would have fired.",
+            matched.len()
+        );
     }
     Ok(())
 }
@@ -388,6 +430,21 @@ mod tests {
             }
         }
         assert_eq!(accepted, [40]);
+    }
+
+    #[test]
+    fn a_failed_reopen_retries_instead_of_processing_the_backlog() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("muted");
+        std::fs::write(&flag, b"").unwrap();
+        let mut gate = MuteGate::new(flag.clone());
+        std::fs::remove_file(&flag).unwrap();
+        assert_eq!(gate.chunk_action(|| {}), ChunkAction::ReopenCapture);
+        gate.retry_reopen();
+        // The next chunk must ask for another reopen, not recognition: the
+        // old pipe still holds audio captured while muted.
+        assert_eq!(gate.chunk_action(|| {}), ChunkAction::ReopenCapture);
+        assert_eq!(gate.chunk_action(|| {}), ChunkAction::Recognize);
     }
 
     #[test]

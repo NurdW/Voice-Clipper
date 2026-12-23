@@ -23,11 +23,17 @@ pub struct VoskRecognizer {
 unsafe extern "C" {
     fn vosk_model_new(model_path: *const c_char) -> *mut VoskModel;
     fn vosk_model_free(model: *mut VoskModel);
-    fn vosk_recognizer_new_grm(model: *mut VoskModel, sample_rate: f32, grammar: *const c_char) -> *mut VoskRecognizer;
-    fn vosk_recognizer_set_grm(recognizer: *mut VoskRecognizer, grammar: *const c_char);
-    fn vosk_recognizer_accept_waveform_s(recognizer: *mut VoskRecognizer, data: *const c_short, length: c_int) -> c_int;
+    fn vosk_recognizer_new_grm(
+        model: *mut VoskModel,
+        sample_rate: f32,
+        grammar: *const c_char,
+    ) -> *mut VoskRecognizer;
+    fn vosk_recognizer_accept_waveform_s(
+        recognizer: *mut VoskRecognizer,
+        data: *const c_short,
+        length: c_int,
+    ) -> c_int;
     fn vosk_recognizer_result(recognizer: *mut VoskRecognizer) -> *const c_char;
-    fn vosk_recognizer_partial_result(recognizer: *mut VoskRecognizer) -> *const c_char;
     fn vosk_recognizer_final_result(recognizer: *mut VoskRecognizer) -> *const c_char;
     fn vosk_recognizer_reset(recognizer: *mut VoskRecognizer);
     fn vosk_recognizer_set_endpointer_delays(
@@ -85,13 +91,6 @@ impl Speech {
         Ok(Self { model, rec })
     }
 
-    /// Replace the grammar at runtime (used if you edit phrases.txt and send SIGHUP).
-    pub fn set_grammar(&mut self, grammar: &str) -> Result<()> {
-        let c = CString::new(grammar).context("grammar contains a NUL byte")?;
-        unsafe { vosk_recognizer_set_grm(self.rec, c.as_ptr()) };
-        Ok(())
-    }
-
     /// Feed 16-bit mono samples. Returns true when Vosk thinks an utterance
     /// ended, in which case `result()` holds the final text for that utterance.
     pub fn accept(&mut self, samples: &[i16]) -> bool {
@@ -110,10 +109,6 @@ impl Speech {
 
     pub fn result(&self) -> String {
         unsafe { c_to_string(vosk_recognizer_result(self.rec)) }
-    }
-
-    pub fn partial(&self) -> String {
-        unsafe { c_to_string(vosk_recognizer_partial_result(self.rec)) }
     }
 
     pub fn final_result(&self) -> String {
@@ -173,9 +168,15 @@ mod tests {
 
     #[test]
     fn reads_confidence_and_treats_a_missing_score_as_none() {
-        assert_eq!(result_conf("{\"text\": \"x\", \"conf\": 0.83}"), Some(0.83_f32));
+        assert_eq!(
+            result_conf("{\"text\": \"x\", \"conf\": 0.83}"),
+            Some(0.83_f32)
+        );
         // Partial and empty results have no conf; that is not the same as 0.0.
-        assert_eq!(result_conf("{\"text\": \"\", \"emitted\": \"partial\"}"), None);
+        assert_eq!(
+            result_conf("{\"text\": \"\", \"emitted\": \"partial\"}"),
+            None
+        );
         assert_eq!(result_conf("not json"), None);
     }
 

@@ -8,7 +8,7 @@
 #   journalctl --user -u voice-clipper -f
 [Unit]
 Description=Voice Clipper — power button and clip button window
-Documentation=file://%h/slopbot/general/clipper/docs/how-to-short-clip.md
+Documentation=file://%h/slopbot/projects/voice-clipper/Voice-Clipper/docs/how-to-short-clip.md
 After=graphical-session.target
 Wants=graphical-session.target
 

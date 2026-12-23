@@ -12,9 +12,9 @@
 use clap::{Parser, Subcommand};
 
 use anyhow::Result;
-use std::io::Write;
 use clipper::config;
 use clipper::{gsr, listen, mic, state};
+use std::io::Write;
 
 /// Print that survives a reader hanging up.
 ///
@@ -25,7 +25,11 @@ macro_rules! say {
 }
 
 #[derive(Parser)]
-#[command(name = "clipctl", version, about = "Voice-triggered game clipping: saves GPU Screen Recorder's replay buffer on a spoken phrase (offline)")]
+#[command(
+    name = "clipctl",
+    version,
+    about = "Voice-triggered game clipping: saves GPU Screen Recorder's replay buffer on a spoken phrase (offline)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -125,18 +129,10 @@ fn set_buffer(seconds: Option<u32>) -> Result<()> {
         return Ok(());
     };
     state::set_gsr_seconds(secs)?;
-    // Only claim a restart if a different process came back; `start()` happily
-    // returns the pid of one that never died.
-    let note = match gsr::pid() {
-        None => "",
-        Some(previous) => match gsr::stop().and_then(|_| gsr::start()) {
-            Ok(new_pid) if new_pid != previous => " and restarted",
-            _ => " (applies when GSR next starts)",
-        },
-    };
     say!(
-        "replay buffer set to {secs} seconds ({}){note}",
-        human_secs(secs)
+        "replay buffer set to {secs} seconds ({}){}",
+        human_secs(secs),
+        gsr::restart_for_new_settings()
     );
     Ok(())
 }
@@ -193,18 +189,14 @@ fn status() -> Result<()> {
     say!("recorder   : {}", gsr::status_line());
     say!("buffer     : {} seconds", gsr::seconds());
     say!("clips to   : {}", gsr::output_dir().display());
-    let mic_on = state::gsr_mic_enabled()?;
-    let desktop_on = state::gsr_desktop_enabled()?;
     say!(
         "audio      : {}",
-        match (mic_on, desktop_on) {
-            (true, true) => "mic + desktop".to_string(),
-            (true, false) => "mic only".to_string(),
-            (false, true) => "desktop only".to_string(),
-            (false, false) => "none (silent video)".to_string(),
-        }
+        state::audio_label(state::gsr_mic_enabled()?, state::gsr_desktop_enabled()?)
     );
-    say!("listening  : {}", if state::is_muted()? { "muted" } else { "on" });
+    say!(
+        "listening  : {}",
+        if state::is_muted()? { "muted" } else { "on" }
+    );
     match config::load_phrases() {
         Ok(p) => say!("phrases    : {}", p.len()),
         Err(e) => say!("phrases    : not set up ({e})"),
@@ -223,12 +215,26 @@ fn set_muted(muted: bool) -> Result<()> {
 }
 
 fn toggle_and_print() -> Result<()> {
-    say!("{}", if state::toggle()? { "muted" } else { "listening" });
+    say!(
+        "{}",
+        if state::toggle()? {
+            "muted"
+        } else {
+            "listening"
+        }
+    );
     Ok(())
 }
 
 fn print_muted() -> Result<()> {
-    say!("{}", if state::is_muted()? { "muted" } else { "listening" });
+    say!(
+        "{}",
+        if state::is_muted()? {
+            "muted"
+        } else {
+            "listening"
+        }
+    );
     Ok(())
 }
 
@@ -278,7 +284,8 @@ fn doctor() -> Result<()> {
     );
     check(
         "libvosk.so present",
-        std::path::Path::new("/usr/lib64/libvosk.so").exists() || std::path::Path::new("/usr/lib/libvosk.so").exists(),
+        std::path::Path::new("/usr/lib64/libvosk.so").exists()
+            || std::path::Path::new("/usr/lib/libvosk.so").exists(),
         "sudo dnf install vosk-api-devel",
     );
     check(
@@ -335,7 +342,6 @@ fn doctor() -> Result<()> {
     // input still produces a steady stream of bytes, which is why a dead mic
     // can look perfectly healthy for hours.
     print!("[    ] microphone signal (listening 3s — say something now)… ");
-    use std::io::Write;
     let _ = std::io::stdout().flush();
     match mic::peak_amplitude(16_000, 3) {
         Ok(peak) => {
@@ -349,7 +355,9 @@ fn doctor() -> Result<()> {
                 say!("quiet");
                 say!("       typical peak {peak} of 32767.");
                 say!("       Nobody spoke during those 3 seconds. That looks identical to a dead");
-                say!("       input, so it proves nothing either way — run it again and talk. If it");
+                say!(
+                    "       input, so it proves nothing either way — run it again and talk. If it"
+                );
                 say!("       stays flat while you are speaking, then suspect the mic or its jack.");
             }
         }

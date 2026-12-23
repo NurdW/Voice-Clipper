@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 
 use crate::config::gsr_dir_file;
 
@@ -145,6 +145,15 @@ fn device_sources(list: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// True when every wanted source is among the known ones. `device:` prefixes
+/// are stripped on both sides: `--list-audio-devices` reports bare names, so
+/// comparing them raw would wait out the full deadline even while the device
+/// is sitting right there.
+fn all_present(want: &[String], known: &[String]) -> bool {
+    want.iter()
+        .all(|w| known.iter().any(|k| device_name(k) == device_name(w)))
+}
+
 /// Give virtual audio devices a moment to exist before recording without them.
 ///
 /// Returns immediately when everything configured is already present, so a normal
@@ -163,7 +172,7 @@ fn await_device_sources(list: &[String]) {
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
         let known = known_audio_devices();
-        if known.is_empty() || want.iter().all(|w| known.iter().any(|k| k == w)) {
+        if known.is_empty() || all_present(&want, &known) {
             return;
         }
         if Instant::now() >= deadline {
@@ -240,22 +249,12 @@ fn source_role(source: &str, roles: &DeviceRoles) -> Option<AudioRole> {
     }
 }
 
-/// Is this source the microphone (as opposed to game and app sound)?
-pub fn is_mic_source(source: &str) -> bool {
-    source_role(source, &device_roles()) == Some(AudioRole::Mic)
-}
-
 /// Drop the sources the user switched off. Split out from `apply_audio_flags`
 /// so it can be tested without touching the real flag files.
 ///
 /// A source of unknown role is dropped while a switch is off: assuming "desktop"
 /// would keep a microphone that PipeWire merely failed to describe.
-fn filter_audio(
-    list: Vec<String>,
-    mic: bool,
-    desktop: bool,
-    roles: &DeviceRoles,
-) -> Vec<String> {
+fn filter_audio(list: Vec<String>, mic: bool, desktop: bool, roles: &DeviceRoles) -> Vec<String> {
     match (mic, desktop) {
         (true, true) => list,
         (false, false) => Vec::new(),
@@ -264,7 +263,9 @@ fn filter_audio(
             .filter(|s| {
                 source_role(s, roles).map_or_else(
                     || {
-                        eprintln!("clipper: skipping '{s}' (unknown role while an audio switch is off)");
+                        eprintln!(
+                            "clipper: skipping '{s}' (unknown role while an audio switch is off)"
+                        );
                         false
                     },
                     |role| match role {
@@ -328,7 +329,10 @@ fn default_audio() -> Vec<String> {
 /// GUI (a state file), then 300. The GUI writes the state file; the env var
 /// exists so a shell or a systemd drop-in can still override everything.
 pub fn seconds() -> u32 {
-    if let Some(v) = env::var("CLIPPER_GSR_SECONDS").ok().and_then(|s| s.parse().ok()) {
+    if let Some(v) = env::var("CLIPPER_GSR_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
         return v;
     }
     crate::state::gsr_seconds().unwrap_or(300)
@@ -539,7 +543,7 @@ pub fn start() -> Result<u32> {
     for source in &audio {
         cmd.args(["-a", source]);
     }
-    let child = cmd
+    let mut child = cmd
         // In replay mode -o is an output *directory*: gsr names each file
         // Replay_<timestamp>.mp4 itself. Passing a file name here makes it
         // create a directory with that name.
@@ -564,13 +568,49 @@ pub fn start() -> Result<u32> {
         )
         .spawn()
         .with_context(|| format!("starting {BIN} on {monitor}"))?;
-    Ok(child.id())
+    let pid = child.id();
+    // Reap the recorder in a detached thread. The listener lives for days and
+    // never waits on its children, so a recorder that died later would linger
+    // as a zombie for the rest of the session.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+/// Restart a running recorder so it picks up changed settings, and return a
+/// suffix for the status message saying what happened. Empty when no recorder
+/// was running, so callers can append it unconditionally.
+///
+/// `stop()` only sends the signal; gsr takes a moment to finalise its file.
+/// Starting while the old process is still alive would find it, return its
+/// pid, and change nothing — so wait for it to actually leave first.
+pub fn restart_for_new_settings() -> &'static str {
+    let Some(previous) = pid() else {
+        return "";
+    };
+    if stop().is_ok() {
+        for _ in 0..30 {
+            if pid().is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    match start() {
+        // Only a different pid proves the restart happened.
+        Ok(new_pid) if new_pid != previous => " (restarted)",
+        _ => " (applies when GSR next starts)",
+    }
 }
 
 /// One-line description of the current recorder state, for status output.
 pub fn status_line() -> String {
     match pid() {
-        Some(p) => format!("gpu-screen-recorder running (pid {p}), {}s buffer", seconds()),
+        Some(p) => format!(
+            "gpu-screen-recorder running (pid {p}), {}s buffer",
+            seconds()
+        ),
         None => "gpu-screen-recorder not running".to_string(),
     }
 }
@@ -606,7 +646,9 @@ mod tests {
 
     #[test]
     fn cmdline_match_needs_the_exact_binary_name() {
-        assert!(cmdline_is_gsr(b"gpu-screen-recorder\0-w\0DP-1\0".as_slice()));
+        assert!(cmdline_is_gsr(
+            b"gpu-screen-recorder\0-w\0DP-1\0".as_slice()
+        ));
         // A grep, or the gtk front-end, must not be mistaken for the recorder.
         assert!(!cmdline_is_gsr(b"grep\0gpu-screen-recorder\0".as_slice()));
         assert!(!cmdline_is_gsr(b"gpu-screen-recorder-gtk\0".as_slice()));
@@ -633,10 +675,7 @@ mod tests {
     fn roles() -> DeviceRoles {
         [
             ("easyeffects_source", AudioRole::Mic),
-            (
-                "alsa_input.pci-0000_09_00.4.analog-stereo",
-                AudioRole::Mic,
-            ),
+            ("alsa_input.pci-0000_09_00.4.analog-stereo", AudioRole::Mic),
             (
                 "alsa_output.pci-0000_09_00.4.analog-stereo.monitor",
                 AudioRole::Desktop,
@@ -656,18 +695,12 @@ mod tests {
             source_role("alsa_input.pci-0000_09_00.4.analog-stereo", &r),
             Some(AudioRole::Mic)
         );
-        assert_eq!(
-            source_role("default_output", &r),
-            Some(AudioRole::Desktop)
-        );
+        assert_eq!(source_role("default_output", &r), Some(AudioRole::Desktop));
         assert_eq!(source_role("app:cs2", &r), Some(AudioRole::Desktop));
         assert_eq!(source_role("app:discord", &r), Some(AudioRole::Desktop));
         // A monitor of an *output* is still desktop sound, despite the name.
         assert_eq!(
-            source_role(
-                "alsa_output.pci-0000_09_00.4.analog-stereo.monitor",
-                &r
-            ),
+            source_role("alsa_output.pci-0000_09_00.4.analog-stereo.monitor", &r),
             Some(AudioRole::Desktop)
         );
         // Unknown is not the same claim as desktop: a switch that is off must
@@ -694,10 +727,15 @@ mod tests {
     #[test]
     fn audio_flags_drop_only_the_side_they_control() {
         let r = roles();
-        let all: Vec<String> = ["app:cs2", "app:discord", "easyeffects_source", "default_output"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let all: Vec<String> = [
+            "app:cs2",
+            "app:discord",
+            "easyeffects_source",
+            "default_output",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
 
         // Both on is the default and drops nothing.
         assert_eq!(filter_audio(all.clone(), true, true, &r).len(), 4);
@@ -725,9 +763,19 @@ mod tests {
             "app:cs2".to_string(),
             "default_output".to_string(),
         ];
-        assert!(apply_audio_flags(list)
-            .iter()
-            .all(|s| !s.contains('|')));
+        assert!(apply_audio_flags(list).iter().all(|s| !s.contains('|')));
+    }
+
+    #[test]
+    fn a_prefixed_device_counts_as_present() {
+        // The config file may name a device with or without the `device:`
+        // prefix; --list-audio-devices reports bare names either way.
+        let known: Vec<String> = ["speakers_copy", "studio_mic"].map(String::from).to_vec();
+        assert!(all_present(
+            &["device:speakers_copy".to_string(), "studio_mic".to_string()],
+            &known
+        ));
+        assert!(!all_present(&["device:gone".to_string()], &known));
     }
 
     #[test]
@@ -741,8 +789,6 @@ mod tests {
         // A missing app just makes a silent track and the PipeWire defaults
         // always exist, so waiting on those would stall every start for nothing.
         assert_eq!(device_sources(&list), vec!["easyeffects_source"]);
-        assert!(
-            device_sources(&["app:cs2".to_string(), "default_output".to_string()]).is_empty()
-        );
+        assert!(device_sources(&["app:cs2".to_string(), "default_output".to_string()]).is_empty());
     }
 }

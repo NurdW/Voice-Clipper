@@ -6,7 +6,7 @@
 #   journalctl --user -u clipper -f        # live log
 [Unit]
 Description=clipper — say a phrase, save the last N seconds of gameplay
-Documentation=file://%h/slopbot/general/clipper/docs/how-to-short-clip.md
+Documentation=file://%h/slopbot/projects/voice-clipper/Voice-Clipper/docs/how-to-short-clip.md
 # PipeWire must be up, otherwise pw-record exits immediately and we restart-loop.
 After=default.target pipewire.service wireplumber.service graphical-session.target
 Wants=wireplumber.service

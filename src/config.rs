@@ -97,27 +97,51 @@ pub fn find_model() -> Result<PathBuf> {
     let mut found: Vec<PathBuf> = fs::read_dir(&base)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("vosk-model")))
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("vosk-model"))
+        })
         .collect();
     found.sort();
-    found.into_iter().next().context("no vosk-model-* directory found")
+    found
+        .into_iter()
+        .next()
+        .context("no vosk-model-* directory found")
 }
-
 
 /// Trigger phrases, one per line. Blank lines and `#` comments are ignored.
 /// Vosk matches words case-insensitively against its own vocabulary, so we
 /// lowercase everything here and keep the file predictable.
 pub fn load_phrases() -> Result<Vec<String>> {
     let path = phrases_path()?;
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("could not read {} (see the example phrases file)", path.display()))?;
+    let raw = fs::read_to_string(&path).with_context(|| {
+        format!(
+            "could not read {} (see the example phrases file)",
+            path.display()
+        )
+    })?;
     let mut out: Vec<String> = Vec::new();
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        let norm = t.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+        let norm = t
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if norm.contains(['"', '\\']) {
+            // One quote in one line would make the whole grammar invalid JSON,
+            // Vosk would reject it, and the listener would never start — over a
+            // typo. Skip the line and say why instead.
+            eprintln!(
+                "clipper: ignoring phrase in {} — quotes and backslashes cannot be part of a phrase: {norm}",
+                path.display()
+            );
+            continue;
+        }
         if !out.contains(&norm) {
             out.push(norm);
         }
@@ -145,7 +169,6 @@ pub fn ensure_dirs() -> Result<()> {
     }
     Ok(())
 }
-
 
 #[cfg(test)]
 mod tests {

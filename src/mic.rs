@@ -9,7 +9,7 @@
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 
 pub struct Mic {
     child: Child,
@@ -48,7 +48,11 @@ fn choose_target(override_: Option<String>, easyeffects_present: bool) -> Option
     if let Some(v) = override_ {
         return Some(v);
     }
-    let name = if easyeffects_present { "easyeffects_source" } else { "default_input" };
+    let name = if easyeffects_present {
+        "easyeffects_source"
+    } else {
+        "default_input"
+    };
     Some(name.to_string())
 }
 
@@ -109,7 +113,9 @@ impl Mic {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::null());
 
-        let mut child = cmd.spawn().context("could not start pw-record (is pipewire running?)")?;
+        let mut child = cmd
+            .spawn()
+            .context("could not start pw-record (is pipewire running?)")?;
         let stdout = child
             .stdout
             .take()
@@ -120,30 +126,18 @@ impl Mic {
     /// Read exactly `buf.len()` bytes of PCM. Errors on EOF, which means
     /// pw-record died and the caller should restart it.
     pub fn read(&mut self, buf: &mut [i16]) -> Result<()> {
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 2)
-        };
-        loop {
-            match self.stdout.read_exact(bytes) {
-                Ok(()) => return Ok(()),
-                // A signal (SIGTERM from systemd, Ctrl-C) interrupts the blocking
-                // read. That is not a mic failure — retry and let the caller's
-                // shutdown check pick the signal up on the next pass.
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    let status = self.child.try_wait().ok().flatten();
-                    return match status {
-                        Some(s) => Err(e).with_context(|| format!("pw-record exited with {s}")),
-                        None => Err(e).context("pw-record stopped producing audio but is still running"),
-                    };
-                }
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 2) };
+        // read_exact already retries on Interrupted, which is what a signal
+        // (SIGTERM from systemd, Ctrl-C) causes — that is not a mic failure.
+        // Anything else means pw-record stopped producing audio.
+        self.stdout.read_exact(bytes).map_err(|e| {
+            let status = self.child.try_wait().ok().flatten();
+            match status {
+                Some(s) => anyhow!("pw-record exited with {s}: {e}"),
+                None => anyhow!("pw-record stopped producing audio but is still running: {e}"),
             }
-        }
-    }
-
-    /// True if the capture process is still alive.
-    pub fn is_alive(&mut self) -> bool {
-        !matches!(self.child.try_wait(), Ok(Some(_)))
+        })
     }
 }
 
@@ -161,7 +155,10 @@ mod tests {
 
     #[test]
     fn the_filtered_mic_is_preferred_when_it_exists() {
-        assert_eq!(choose_target(None, true).as_deref(), Some("easyeffects_source"));
+        assert_eq!(
+            choose_target(None, true).as_deref(),
+            Some("easyeffects_source")
+        );
     }
 
     #[test]

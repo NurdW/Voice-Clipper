@@ -48,6 +48,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
+        # rust-lld does not search /usr/local/lib by default, so point it at
+        # where the libvosk step put the library.
+        env:
+          RUSTFLAGS: "-L/usr/local/lib"
         run: cargo build --release --locked
 
       - name: Package AppImage

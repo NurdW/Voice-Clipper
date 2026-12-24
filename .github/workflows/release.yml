@@ -74,7 +74,10 @@ jobs:
           sudo ln -sf "$(command -v python3)" /usr/local/bin/python2.7
           # Static single-thread OpenBLAS, fetched by hand: kaldi's own script
           # predates OpenBLAS changing GitHub accounts, and its pinned 0.3.20
-          # does not build on the runner's CPU (getarch_2nd errors).
+          # does not build on the runner's CPU (getarch_2nd errors). The two
+          # symlinks exist because modern OpenBLAS folds BLAS and LAPACK into
+          # libopenblas.a, while the patched vosk Makefile still names all
+          # three archives.
           # OpenFST likewise by hand: kaldi's script clones the alphacep fork
           # at 1.8.0, but the Fedora fst patches above expect the FST_FLAGS_
           # macros that openfst 1.8.3+ introduced. Taken from the Debian
@@ -85,6 +88,8 @@ jobs:
             && curl -fsLo ob.tar.gz https://github.com/xianyi/OpenBLAS/archive/refs/tags/v0.3.28.tar.gz \
             && mkdir -p OpenBLAS && tar xzf ob.tar.gz -C OpenBLAS --strip-components=1 \
             && make -C OpenBLAS PREFIX="$PWD/OpenBLAS/install" DYNAMIC_ARCH=1 USE_LOCKING=1 USE_THREAD=0 -j"$(nproc)" all install \
+            && ln -s libopenblas.a OpenBLAS/install/lib/liblapack.a \
+            && ln -s libopenblas.a OpenBLAS/install/lib/libblas.a \
             && curl -fsLo openfst.tar.gz https://deb.debian.org/debian/pool/main/o/openfst/openfst_1.8.4.orig.tar.bz2 \
             && tar xf openfst.tar.gz \
             && (cd openfst-1.8.4 && autoreconf -ivf && ./configure --enable-static --enable-shared --enable-ngram-fsts --prefix="$PWD" >/dev/null && make -j"$(nproc)" && make install) \

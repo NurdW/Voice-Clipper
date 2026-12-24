@@ -81,7 +81,10 @@ jobs:
             && make -C OpenBLAS PREFIX="$PWD/OpenBLAS/install" DYNAMIC_ARCH=1 USE_LOCKING=1 USE_THREAD=0 -j"$(nproc)" all install \
             && curl -fsLo openfst.tar.gz https://deb.debian.org/debian/pool/main/o/openfst/openfst_1.8.4.orig.tar.bz2 \
             && tar xf openfst.tar.gz \
-            && (cd openfst-1.8.4 && autoreconf -ivf && ./configure --enable-static --disable-shared --prefix="$PWD" >/dev/null && make -j"$(nproc)" && make install) \
+            # Both lib kinds: kaldi's configure insists on seeing libfst.so,
+            # while vosk's Makefile links the static libfst.a — one build
+            # satisfies both.
+            && (cd openfst-1.8.4 && autoreconf -ivf && ./configure --enable-static --enable-shared --prefix="$PWD" >/dev/null && make -j"$(nproc)" && make install) \
             && ln -sfn openfst-1.8.4 openfst)
           (cd kaldi/src && ./configure --mathlib=OPENBLAS_NO_F2C --use-cuda=no \
             && make -j"$(nproc)" depend && make -j"$(nproc)" online2 lm rnnlm)

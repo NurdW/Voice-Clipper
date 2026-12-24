@@ -80,7 +80,7 @@ jobs:
             && mkdir -p OpenBLAS && tar xzf ob.tar.gz -C OpenBLAS --strip-components=1 \
             && make -C OpenBLAS PREFIX="$PWD/OpenBLAS/install" DYNAMIC_ARCH=1 USE_LOCKING=1 USE_THREAD=0 -j"$(nproc)" all install \
             && curl -fsLo openfst.tar.gz https://deb.debian.org/debian/pool/main/o/openfst/openfst_1.8.4.orig.tar.bz2 \
-            && tar xzf openfst.tar.gz \
+            && tar xf openfst.tar.gz \
             && (cd openfst-1.8.4 && ./configure --enable-static --disable-shared --prefix="$PWD/../openfst" >/dev/null && make -j"$(nproc)" && make install))
           (cd kaldi/src && ./configure --mathlib=OPENBLAS_NO_F2C --use-cuda=no \
             && make -j"$(nproc)" depend && make -j"$(nproc)" online2 lm rnnlm)

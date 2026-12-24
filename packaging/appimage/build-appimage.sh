@@ -42,6 +42,8 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" "$APPDIR/icons/64x64"
 cp target/release/clipctl target/release/voice-clipper "$APPDIR/usr/bin/"
 cp "$VOSK_LIB" "$APPDIR/usr/lib/libvosk.so"
 cp assets/voice-clipper.png "$APPDIR/icons/64x64/voice-clipper.png"
+# appimagetool wants the icon at the AppDir top level too (makes .DirIcon).
+cp assets/voice-clipper.png "$APPDIR/voice-clipper.png"
 cp packaging/appimage/voice-clipper.desktop "$APPDIR/voice-clipper.desktop"
 cp packaging/appimage/AppRun "$APPDIR/AppRun"
 chmod +x "$APPDIR/AppRun"
@@ -72,4 +74,14 @@ else
     "$APPIAMETOOL" "$APPDIR" "$APPIMAGE"
 fi
 chmod +x "$APPIMAGE"
+# appimagetool runs zsyncmake from its own runtime directory (often $HOME),
+# so the .zsync lands there rather than next to the AppImage. Collect it.
+ZSYNC_NAME="$(basename "$APPIMAGE").zsync"
+for cand in "$PWD/$ZSYNC_NAME" "$HOME/$ZSYNC_NAME" "$APPDIR/$ZSYNC_NAME"; do
+    if [ -f "$cand" ]; then mv -f "$cand" "$APPIMAGE.zsync"; break; fi
+done
+if [ -n "${UPDATE_INFO:-}" ] && [ ! -f "$APPIMAGE.zsync" ]; then
+    echo "UPDATE_INFO was set but no .zsync file was produced" >&2
+    exit 1
+fi
 ls -lh "$OUT_DIR"

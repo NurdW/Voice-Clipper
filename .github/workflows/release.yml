@@ -127,6 +127,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          clobber: true
           files: |
             dist/Voice-Clipper-x86_64.AppImage
             dist/Voice-Clipper-x86_64.AppImage.zsync

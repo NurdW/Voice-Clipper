@@ -17,8 +17,8 @@
       gotchas before touching it).
 
 ## Next
-- [ ] Confirm the v2.2.3 tag run published the AppImage + .zsync to the
-      release, then test the download on a clean machine if possible.
+- [x] v2.2.3 tag run published AppImage + .zsync to the release; download,
+      extract and `clipctl --version` verified from the published asset.
 - [ ] Flatpak on Flathub — the real "one command, updates with the system".
       Harder than the AppImage:
       - the app spawns `gpu-screen-recorder` as a subprocess; GSR needs
@@ -35,6 +35,9 @@
       AppRun logic in `packaging/appimage/`.
 
 ## Gotchas
+- appimagetool writes the `.zsync` next to its own runtime (often `$HOME`),
+  not next to the output AppImage; `build-appimage.sh` collects it after the
+  run and fails loudly if UPDATE_INFO was set but no zsync appeared.
 - `packaging/appimage/build-appimage.sh` must pass ABSOLUTE paths to
   appimagetool (it fails cryptically otherwise), and sets
   `APPIMAGELAUNCHER_DISABLE=1` so a desktop AppImageLauncher (binfmt) does

@@ -12,10 +12,13 @@
       AppImage on every `v*` tag push. Built on ubuntu-22.04 on purpose —
       older glibc means the AppImage runs on older distros. Do not bump the
       runner image without thinking about glibc targets.
+- [x] CI builds libvosk 0.3.50 from source (pipeline green on a
+      workflow_dispatch test run; the recipe took many iterations — see
+      gotchas before touching it).
 
 ## Next
-- [ ] Push the v2.2.3 tag and confirm the workflow publishes the AppImage to
-      the release (first real run of the pipeline).
+- [ ] Confirm the v2.2.3 tag run published the AppImage + .zsync to the
+      release, then test the download on a clean machine if possible.
 - [ ] Flatpak on Flathub — the real "one command, updates with the system".
       Harder than the AppImage:
       - the app spawns `gpu-screen-recorder` as a subprocess; GSR needs
@@ -23,8 +26,9 @@
         `--socket=pipewire-0` etc. in the manifest, or shipping GSR inside
         the Flatpak;
       - Flathub forbids downloading prebuilt binaries in CI, so libvosk must
-        be built from source as a flatpak-builder module (vosk-api pulls in
-        Kaldi — heavy);
+        be built from source as a flatpak-builder module — the CI recipe in
+        `.github/workflows/release.yml` is the working reference (kaldi +
+        openfst + openblas, all -fPIC);
       - needs a Flathub account, a review PR, and a maintainer name/email in
         the manifest.
       Start from the existing `desktop/voice-clipper.desktop` and the
@@ -35,14 +39,26 @@
   appimagetool (it fails cryptically otherwise), and sets
   `APPIMAGELAUNCHER_DISABLE=1` so a desktop AppImageLauncher (binfmt) does
   not hijack the tool mid-build.
-- Upstream stopped shipping prebuilt libvosk after 0.3.45, and the app needs
-  0.3.50 APIs (`vosk_recognizer_set_endpointer_delays`), so CI BUILDS libvosk
-  from source (alphacep/vosk-api 0.3.50 + the alphacep/kaldi pin Fedora uses,
-  `make openfst openblas` then `make online2 lm rnnlm`). Cached in
-  actions/cache keyed `libvosk-0.3.50-kaldi93ef0019-ubuntu2204-v1`; first
-  release after a cache miss takes ~30 extra minutes. Local Fedora builds use
-  the distro `vosk-api-devel`. The FFI in `src/vosk.rs` only uses long-stable
-  calls, so version skew is fine.
+- The libvosk-from-source recipe in the workflow is load-bearing and
+  non-obvious; every one of these was a failed CI run:
+  - upstream prebuilts stop at 0.3.45, which lacks
+    `vosk_recognizer_set_endpointer_delays` (the app needs 0.3.50);
+  - kaldi pin = alphacep/kaldi 93ef0019 (same as Fedora) + Fedora's four
+    patches kaldi-fst, kaldi-lapack, kaldi-openblas, vosk-lapack (NOT
+    vosk-lib_fst — we keep static libfst so libvosk.so is self-contained);
+  - OpenBLAS 0.3.28 from the (redirecting) xianyi URL: 0.3.20/0.3.23 fail
+    getarch on the runner CPU, 0.3.24+ LAPACK prototypes need the Fedora
+    patches; liblapack.a/libblas.a are symlinks to libopenblas.a;
+  - OpenFST 1.8.4 from the Debian archive (openfst.org blocks CI runners;
+    needs autoreconf, `--enable-ngram-fsts`, and BOTH static+shared libs —
+    kaldi's configure demands libfst.so, vosk links libfst.a);
+  - openfst AND kaldi must build with -fPIC (static archives link into the
+    shared libvosk.so);
+  - kaldi configure needs `--mathlib=OPENBLAS_NO_F2C` (defaults to MKL) and
+    a binary literally named `python2.7` (symlink to python3 satisfies it);
+  - rust-lld does not search /usr/local/lib; RUSTFLAGS=-L/usr/local/lib.
+  The whole build is cached (actions/cache key `libvosk-...`); a cache miss
+  costs ~35 minutes.
 - The AppImage desktop entry (`packaging/appimage/voice-clipper.desktop`)
   is deliberately separate from `desktop/voice-clipper.desktop`: the latter
   has `@HOME@` substitution and a per-machine `VOICE_CLIPPER_POS`.

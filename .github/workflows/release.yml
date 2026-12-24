@@ -77,7 +77,9 @@ jobs:
           # does not build on the runner's CPU (getarch_2nd errors). The two
           # symlinks exist because modern OpenBLAS folds BLAS and LAPACK into
           # libopenblas.a, while the patched vosk Makefile still names all
-          # three archives.
+          # three archives. openfst and kaldi are built with -fPIC because
+          # their static archives get linked into the shared libvosk.so
+          # (Fedora gets this for free from its global build flags).
           # OpenFST likewise by hand: kaldi's script clones the alphacep fork
           # at 1.8.0, but the Fedora fst patches above expect the FST_FLAGS_
           # macros that openfst 1.8.3+ introduced. Taken from the Debian
@@ -92,9 +94,10 @@ jobs:
             && ln -s libopenblas.a OpenBLAS/install/lib/libblas.a \
             && curl -fsLo openfst.tar.gz https://deb.debian.org/debian/pool/main/o/openfst/openfst_1.8.4.orig.tar.bz2 \
             && tar xf openfst.tar.gz \
-            && (cd openfst-1.8.4 && autoreconf -ivf && ./configure --enable-static --enable-shared --enable-ngram-fsts --prefix="$PWD" >/dev/null && make -j"$(nproc)" && make install) \
+            && (cd openfst-1.8.4 && autoreconf -ivf && ./configure --enable-static --enable-shared --enable-ngram-fsts --prefix="$PWD" CXXFLAGS="-O2 -fPIC" >/dev/null && make -j"$(nproc)" && make install) \
             && ln -sfn openfst-1.8.4 openfst)
           (cd kaldi/src && ./configure --mathlib=OPENBLAS_NO_F2C --use-cuda=no \
+            && echo 'CXXFLAGS += -fPIC' >> kaldi.mk \
             && make -j"$(nproc)" depend && make -j"$(nproc)" online2 lm rnnlm)
           (cd src && make KALDI_ROOT=../kaldi HAVE_OPENBLAS_NO_F2C=1)
           cp src/libvosk.so ../libvosk.so
